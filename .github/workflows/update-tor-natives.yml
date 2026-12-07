@@ -107,7 +107,8 @@ jobs:
           if ! gh pr list --head "$BRANCH" --json number -q '.[0].number' | grep -q '[0-9]'; then
             gh pr create \
               --title "build(tor): upstream tpo/core/tor ${NEW}" \
-              --body "tpo/core/tor has ${NEW} (was ${PIN}). Rebuild Tor-Android-build-script, then refresh OnionVPN natives."
+              --body "tpo/core/tor has ${NEW} (was ${PIN}). Rebuild Tor-Android-build-script, then refresh OnionVPN natives." \
+              || echo "WARNING: Could not create PR (GitHub Actions may not have PR creation permission). Branch $BRANCH was pushed."
           fi
 
   bump-binaries:
@@ -189,5 +190,6 @@ jobs:
           if ! gh pr list --head "$BRANCH" --json number -q '.[0].number' | grep -q '[0-9]'; then
             gh pr create \
               --title "build(natives): Tor+PTs ${NEW}" \
-              --body "tor.release.tag ${PIN} → ${NEW}. DNSCrypt stays vendored."
+              --body "tor.release.tag ${PIN} → ${NEW}. DNSCrypt stays vendored." \
+              || echo "WARNING: Could not create PR (GitHub Actions may not have PR creation permission). Branch $BRANCH was pushed."
           fi
