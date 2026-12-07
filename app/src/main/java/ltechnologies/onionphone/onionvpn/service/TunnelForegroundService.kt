@@ -1712,10 +1712,10 @@ class TunnelForegroundService : Service() {
                     continue
                 }
                 if (tunnelJob?.isActive == true) return@launch
-                val attempt = alwaysOnRecoveryAttempt.incrementAndGet()
+                val nextAttempt = alwaysOnRecoveryAttempt.incrementAndGet()
                 Timber.i(
                     "Blocking recovery attempt %d/%d",
-                    attempt,
+                    nextAttempt,
                     MAX_ALWAYS_ON_RECOVERY,
                 )
                 lifecycleMutex.withLock {

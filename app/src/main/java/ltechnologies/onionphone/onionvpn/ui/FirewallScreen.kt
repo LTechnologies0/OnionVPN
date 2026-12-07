@@ -24,6 +24,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.platform.LocalLocale
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -185,7 +186,8 @@ private fun RuleRow(rule: FirewallRule, onDelete: () -> Unit) {
 
 @Composable
 private fun JournalRow(entry: FirewallJournalEntry) {
-    val time = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    val locale = LocalLocale.current.platformLocale
+    val time = SimpleDateFormat("HH:mm:ss", locale)
         .format(Date(entry.timestampEpochMs))
     val threatLabel = threatLabelOrNull(entry.threatCategory)
     val destColor = threatTextColor(entry.threatCategory)

@@ -34,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLocale
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
@@ -41,7 +42,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import android.content.Intent
 import java.text.SimpleDateFormat
 import java.util.Date
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -775,7 +775,8 @@ fun SettingsScreen(
         )
         val reputation by domainReputation.status.collectAsStateWithLifecycle()
         val lastUpdate = if (reputation.lastSuccessEpochMs > 0L) {
-            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
+            val locale = LocalLocale.current.platformLocale
+            SimpleDateFormat("yyyy-MM-dd HH:mm", locale)
                 .format(Date(reputation.lastSuccessEpochMs))
         } else {
             stringResource(R.string.domain_lists_never)
