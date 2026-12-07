@@ -33,7 +33,7 @@ fun TorNodePickerDialog(
     onDismiss: () -> Unit,
 ) {
     var selected by remember {
-        mutableStateOf(TorCountryCatalog.parseNodeCodes(initialRaw).toMutableSet())
+        mutableStateOf(TorCountryCatalog.parseNodeCodes(initialRaw).toMutableSet().toSet())
     }
     var query by remember { mutableStateOf("") }
     val countries = remember { TorCountryCatalog.countries }

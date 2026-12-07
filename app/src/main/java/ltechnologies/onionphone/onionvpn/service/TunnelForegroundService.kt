@@ -1394,7 +1394,7 @@ class TunnelForegroundService : Service() {
         }
 
         // Hold CPU while Connected (OnionShare holds wake lock while Tor network on).
-        acquireTunnelWakeLock(timeoutMs = null)
+        acquireTunnelWakeLock(CONNECTED_WAKELOCK_TIMEOUT_MS)
 
         if (preferences.openVpnOverTorEnabled && preferences.openVpnProfileConfigured) {
             // Disk is source of truth for imported .ovpn (prefs can drift after clear data).
@@ -1666,7 +1666,7 @@ class TunnelForegroundService : Service() {
             tor.stop()
             releaseTunnelWakeLock()
         } else {
-            acquireTunnelWakeLock(timeoutMs = null)
+            acquireTunnelWakeLock(BLOCKING_WAKELOCK_TIMEOUT_MS)
             tor.signalDormant()
             Timber.i(
                 "Kill-switch Blocking TUN only — engine=%s kept for recovery (dormant=%s)",
@@ -2376,6 +2376,11 @@ class TunnelForegroundService : Service() {
          */
         private const val BOOTSTRAP_WAKELOCK_TIMEOUT_MS =
             ONIONMASQ_BOOTSTRAP_TIMEOUT_MS + VALIDATION_TIMEOUT_MS + 30_000L
+        /** Safety timeout for Connected wake lock — release path always calls releaseTunnelWakeLock(),
+         * but a timeout prevents permanent wake lock if the release path is skipped due to a crash. */
+        private const val CONNECTED_WAKELOCK_TIMEOUT_MS = 30 * 60_000L
+        /** Safety timeout for Blocking wake lock (dormant Tor kept for recovery). */
+        private const val BLOCKING_WAKELOCK_TIMEOUT_MS = 15 * 60_000L
         /** After full validateAll timeout: local wiring + OS leak checks only. */
         private const val HARD_GATE_TIMEOUT_MS = 45_000L
         /** Every N lite validations → one full (includes exit-IP). ~7.5 min at 45s. */
