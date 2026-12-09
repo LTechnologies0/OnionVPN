@@ -41,7 +41,7 @@ class AntiLeakDnsCryptTest(private val requiredSubstring: String) {
             "[sources.'public-resolvers']",
             "minisign_key",
             "cache = true",
-            "timeout = 20000",
+            "timeout = 120",
             "http3 = false",
             "lb_estimator = false",
             "lb_strategy = 'p2'",
