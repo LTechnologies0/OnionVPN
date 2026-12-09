@@ -474,7 +474,7 @@ internal class ArtiRuntime(
      */
     private suspend fun waitForListeners(
         ports: TunnelRuntimePorts,
-        timeoutMs: Long = 180_000,
+        timeoutMs: Long = 120_000,
         pollMs: Long = 500,
     ) {
         val deadline = System.currentTimeMillis() + timeoutMs
