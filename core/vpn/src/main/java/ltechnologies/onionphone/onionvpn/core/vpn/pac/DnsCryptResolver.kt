@@ -26,7 +26,7 @@ object DnsCryptResolver {
         hostname: String,
         dnsCryptHost: String,
         dnsCryptPort: Int,
-        timeoutMs: Int = 8_000,
+        timeoutMs: Int = 120_000,
     ): InetAddress {
         val host = TorNetPolicy.normalizeHostname(hostname)
         if (host.isEmpty()) throw IllegalArgumentException("empty hostname")
