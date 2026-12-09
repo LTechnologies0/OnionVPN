@@ -21,7 +21,7 @@ object TorDnsResolve {
     fun resolveA(
         hostname: String,
         dnsPort: Int,
-        timeoutMs: Int = 15_000,
+        timeoutMs: Int = 120_000,
         dnsHost: String = "127.0.0.1",
     ): String {
         val host = hostname.trim().trimEnd('.').lowercase()
@@ -31,7 +31,7 @@ object TorDnsResolve {
         val id = ThreadLocalRandom.current().nextInt(0, 0xFFFF)
         val query = buildQuery(host, id)
         DatagramSocket(null).use { sock ->
-            sock.soTimeout = timeoutMs.coerceIn(500, 60_000)
+            sock.soTimeout = timeoutMs.coerceIn(500, 120_000)
             // Bind loopback so we never accept spoofed answers from other interfaces.
             sock.bind(InetSocketAddress(InetAddress.getByName(dnsHost), 0))
             sock.send(

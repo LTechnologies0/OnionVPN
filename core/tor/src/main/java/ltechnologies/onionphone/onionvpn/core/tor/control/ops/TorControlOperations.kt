@@ -166,7 +166,7 @@ internal class TorControlOperations(
     /**
      * Tor-side DNS: RESOLVE + poll address-mappings/cache (ADDRMAP is preferred at client).
      */
-    fun resolve(hostname: String, timeoutMs: Long = 15_000): Result<String> = runCatching {
+    fun resolve(hostname: String, timeoutMs: Long = 120_000): Result<String> = runCatching {
         val host = TorControlWire.requireHostname(hostname)
         Timber.d("control RESOLVE host_len=%d timeoutMs=%d", host.length, timeoutMs)
         sendResolve(host).getOrThrow()
