@@ -1493,7 +1493,7 @@ class TorProcessManager(
                     .proxy(proxy)
                     .dns(GeoIpTorSocksDns)
                     .connectTimeout(20, TimeUnit.SECONDS)
-                    .readTimeout(180, TimeUnit.SECONDS)
+                    .readTimeout(120, TimeUnit.SECONDS)
                     .applyTorClientHardening()
                     .build()
                 val request = Request.Builder()
