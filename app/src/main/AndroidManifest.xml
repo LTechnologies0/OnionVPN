@@ -52,7 +52,7 @@
             android:excludeFromRecents="true"
             android:exported="false"
             android:launchMode="singleTop"
-            android:showWhenLocked="true" tools:targetApi="27"
+            android:showWhenLocked="true"
             android:taskAffinity=""
             android:theme="@style/Theme.OnionVPN"
             android:turnScreenOn="true" tools:targetApi="27" />
