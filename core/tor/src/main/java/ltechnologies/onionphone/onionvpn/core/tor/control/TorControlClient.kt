@@ -184,12 +184,15 @@ class TorControlClient {
     fun setGeoIpFiles(geoIpPath: String, geoIp6Path: String): Result<Unit> =
         ops.setGeoIpFiles(geoIpPath, geoIp6Path)
 
-    suspend fun resolve(hostname: String, timeoutMs: Long = 15_000): Result<String> =
+    suspend fun resolve(hostname: String, timeoutMs: Long = 120_000): Result<String> =
         runCatching { resolveViaAddrMap(hostname, timeoutMs) }
 
     /**
      * control-spec RESOLVE: answers arrive as ADDRMAP events (preferred), with
      * address-mappings/cache poll as fallback if the event was missed.
+     *
+     * Default timeout matches Tor SocksTimeout (120s) — cold Tor circuits can take
+     * the full SocksTimeout to build, so RESOLVE must not abort before then.
      */
     private suspend fun resolveViaAddrMap(hostname: String, timeoutMs: Long): String {
         val host = TorControlWire.requireHostname(hostname)
