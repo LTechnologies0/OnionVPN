@@ -170,9 +170,12 @@ object DnsCryptConfigWriter {
             # HTTP/3 = QUIC/UDP — impossible / leaky on Tor SOCKS; keep off explicitly.
             http3 = false
             http3_probe = false
-            # Query wait (ms). Must stay < TunDnsMux DNS_TIMEOUT (25s) so mux can retry.
-            # Upstream example caps ~10s as "reasonable"; Tor RTT needs more headroom.
-            timeout = 20000
+            # Query wait (ms). Must stay ≥ Tor SocksTimeout (120s) so DNSCrypt does not
+            # abort upstream queries while Tor is still building cold circuits, and ≤
+            # TunDnsMux DNS_TIMEOUT so the mux times out first and can retry.
+            # 120s matches Tor's SocksTimeout — aborting earlier causes false failures
+            # during cold bootstrap when circuit building exceeds 20s.
+            timeout = 120000
             # Do not shrink timeout under load — Tor latency already dominates.
             timeout_load_reduction = 0.0
             # Reuse DoH TCP on the KeepAliveIsolateSOCKSAuth circuit (path-spec / prop 368).
