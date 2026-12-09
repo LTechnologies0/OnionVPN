@@ -957,11 +957,12 @@ class TunDnsMux(
         private const val MTU = 1280
         private const val PROTO_UDP = 17
         /**
-         * Align with Arti/C Tor resolve budgets (~60s) + one short retry.
-         * Arti stream resolve_timeout default was 10s (too tight vs little-t).
+         * Total DNS forward budget must be ≥ DNSCrypt timeout (120s) ≥ Tor SocksTimeout
+         * (120s) so the mux never gives up before Tor finishes building cold circuits.
+         * Primary + retry ≈ 125s; Arti stream resolve_timeout default was 10s (too tight).
          */
-        private const val DNS_TIMEOUT_MS = 25_000
-        private const val DNS_RETRY_TIMEOUT_MS = 15_000
+        private const val DNS_TIMEOUT_MS = 100_000
+        private const val DNS_RETRY_TIMEOUT_MS = 25_000
         private const val DNS_RESPONSE_CAP = 2048
         private const val EMPTY_READ_BASE_NS = 200_000L // 0.2ms base, exponential cap ~51ms
         private val DNS_CORE_THREADS =
