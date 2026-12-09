@@ -124,8 +124,8 @@ object TorPathValidator {
         val refuseUnknownExits = config.contains("RefuseUnknownExits 1")
         val controlSocket = config.contains("ControlSocket ") && config.contains("CookieAuthentication 1")
         // SocksTimeout must match Tor SocksTimeout anchor (120s) so SOCKS clients don't
-        // outlive circuit-build capability. Check exact value or via regex for >=120.
-        val socksTimeoutVal = Regex("""SocksTimeout\s*=\s*([1-9][0-9]*)""").find(config)?.groupValues
+        // outlive circuit-build capability. Tor config uses space separation (no =).
+        val socksTimeoutVal = Regex("""SocksTimeout\s+([1-9][0-9]*)""").find(config)?.groupValues
             ?.getOrNull(1)?.toIntOrNull() ?: 0
         val socksTimeoutOk = socksTimeoutVal >= 120
         val socksIsolation = config.contains("IsolateDestAddr") &&
