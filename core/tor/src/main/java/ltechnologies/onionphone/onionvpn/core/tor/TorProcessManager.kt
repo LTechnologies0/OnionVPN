@@ -1306,7 +1306,7 @@ class TorProcessManager(
     /** Step 6: control bootstrap + local Socks/DNSPort readiness. */
     private suspend fun waitForBootstrap(
         ports: TunnelRuntimePorts,
-        timeoutMs: Long = 180_000,
+        timeoutMs: Long = 120_000,
         pollMs: Long = 1_000,
     ) {
         val deadline = System.currentTimeMillis() + timeoutMs
