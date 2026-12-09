@@ -689,12 +689,15 @@ class TunnelForegroundService : Service() {
                                     OnionAutomapAllocator.clear()
                                     // Sidecar IsolationTokens are sticky per username —
                                     // rotate app + DNSCrypt tokens (KeepAliveIsolateSOCKSAuth).
-                                    val epoch = TunnelEndpoints.bumpAppSocksNymEpoch()
-                                    onionmasqDnsNymEpoch = epoch
+                                    // Bump epoch only AFTER DNSCrypt token rotates successfully;
+                                    // if DNSCrypt start fails, epoch stays so `dnscrypt-nN`
+                                    // still matches the sidecar allowlist.
                                     val ports = runtimePorts
                                     val sidecar = ltechnologies.onionphone.onionvpn.core.vpn.onionmasq
                                         .OnionmasqSocksSidecar.socksPortOrZero()
-                                    val dnsUser = TunnelEndpoints.dnsCryptSocksUser(epoch)
+                                    val nextEpoch = TunnelEndpoints.appSocksNymEpoch + 1
+                                    val dnsUser = TunnelEndpoints.dnsCryptSocksUser(nextEpoch)
+                                    var rotatedOk = false
                                     if (ports != null && sidecar > 0) {
                                         // Circuits already rotated — never let bind/DNSCrypt
                                         // failure flip NEWNYM to Result.failure / leave epoch
@@ -715,11 +718,17 @@ class TunnelForegroundService : Service() {
                                                 socksPortOverride = sidecar,
                                                 socksUserOverride = dnsUser,
                                             ).getOrThrow()
+                                            rotatedOk = true
                                         }.onFailure {
-                                            Timber.w(it, "DNSCrypt NEWNYM token rotate failed")
+                                            Timber.w(it, "DNSCrypt NEWNYM token rotate failed — epoch not bumped")
                                         }
                                     } else {
                                         dnsCrypt.clearQueryCache()
+                                        rotatedOk = true
+                                    }
+                                    if (rotatedOk) {
+                                        TunnelEndpoints.bumpAppSocksNymEpoch()
+                                        onionmasqDnsNymEpoch = nextEpoch
                                     }
                                     Result.success(Unit)
                                 } else {
@@ -738,13 +747,14 @@ class TunnelForegroundService : Service() {
                             val nym = tor.newNym()
                             if (nym.isSuccess) {
                                 // C Tor KeepAliveIsolateSOCKSAuth sticks on u{uid} until
-                                // username rotates — bump epoch on every successful NEWNYM.
-                                // Rewrite DNSCrypt IsolationToken (`dnscrypt-nN`). Recreate
-                                // SocksDnsBootstrapRelay only where it owns :torDnsPort (Arti);
-                                // little-t DNSPort already binds that port.
-                                val epoch = TunnelEndpoints.bumpAppSocksNymEpoch()
+                                // username rotates — bump epoch only AFTER DNSCrypt token
+                                // rotates successfully. If DNSCrypt start fails, the epoch
+                                // must stay at its old value so DNSCrypt's `dnscrypt-nN`
+                                // IsolationToken still matches the sidecar allowlist.
                                 val ports = runtimePorts
-                                val dnsUser = TunnelEndpoints.dnsCryptSocksUser(epoch)
+                                val nextEpoch = TunnelEndpoints.appSocksNymEpoch + 1
+                                val dnsUser = TunnelEndpoints.dnsCryptSocksUser(nextEpoch)
+                                var rotatedOk = false
                                 if (ports != null) {
                                     runCatching {
                                         if (preferences.torEngine == TorEngine.ARTI) {
@@ -771,9 +781,14 @@ class TunnelForegroundService : Service() {
                                             preferences,
                                             socksUserOverride = dnsUser,
                                         ).getOrThrow()
+                                        rotatedOk = true
                                     }.onFailure {
-                                        Timber.w(it, "DNSCrypt NEWNYM token rotate failed")
+                                        Timber.w(it, "DNSCrypt NEWNYM token rotate failed — epoch not bumped")
                                     }
+                                }
+                                if (rotatedOk) {
+                                    TunnelEndpoints.bumpAppSocksNymEpoch()
+                                    onionmasqDnsNymEpoch = nextEpoch
                                 }
                                 if (preferences.torEngine == TorEngine.LITTLE_T) {
                                     lastLittleTNewNymMs = System.currentTimeMillis()
