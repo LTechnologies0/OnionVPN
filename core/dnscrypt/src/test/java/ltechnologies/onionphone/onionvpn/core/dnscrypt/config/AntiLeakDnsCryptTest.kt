@@ -142,7 +142,7 @@ class AntiLeakDnsCryptAnonymizedTest {
             ),
         )
         assertTrue(on.contains("query_padding:"))
-        assertTrue(on.contains("block ECS:"))
+        assertTrue(on.contains("block_ecs = true"))
 
         val off = DnsCryptConfigWriter.write(
             configDirectory = "/tmp",
@@ -152,6 +152,6 @@ class AntiLeakDnsCryptAnonymizedTest {
             ),
         )
         assertTrue(off.contains("query_padding disabled"))
-        assertTrue(off.contains("ECS block preference off"))
+        assertTrue(off.contains("block_ecs = false"))
     }
 }

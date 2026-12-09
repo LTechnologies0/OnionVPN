@@ -191,11 +191,9 @@ object DnsCryptConfigWriter {
             } else {
                 "# query_padding disabled by preference (protocol may still pad)"
             }}
-            ${if (preferences.dnsCryptBlockEcs) {
-                "# block ECS: never set edns_client_subnet (would deanonymize over Tor exits)"
-            } else {
-                "# ECS block preference off"
-            }}
+            # block_ecs: never send EDNS Client Subnet (would deanonymize over Tor exits).
+            # Honored by dnscrypt-proxy as a real directive.
+            block_ecs = ${preferences.dnsCryptBlockEcs}
 
             # Upstream DNSCrypt server connections go through Tor SOCKS (isolated port).
             # Username/password → IsolateSOCKSAuth token (socks-extensions stream isolation).
