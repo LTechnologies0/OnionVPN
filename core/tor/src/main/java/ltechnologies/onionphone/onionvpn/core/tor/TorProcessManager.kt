@@ -730,16 +730,23 @@ class TorProcessManager(
                             IOException("DisableNetwork=1 failed — abort hard recover", e),
                         )
                     }
-                    control.setDisableNetwork(false).getOrElse { e ->
-                        // Leave fail-closed: try once more to re-enable, then surface error.
-                        control.setDisableNetwork(false)
-                        return@withTorDowntime Result.failure(
-                            IOException(
-                                "DisableNetwork=0 failed — Tor may still be offline",
-                                e,
-                            ),
+                    control.setDisableNetwork(false)
+                    val retry = control.setDisableNetwork(false)
+                    if (!retry.isSuccess) {
+                        // Both attempts failed — throw so withTorDowntime's finally
+                        // keeps bridges paused (ok stays false) instead of unpausing
+                        // into a Tor that still has DisableNetwork=1. Fail-closed.
+                        throw IOException(
+                            "DisableNetwork=0 failed twice — Tor may still be offline",
+                            retry.exceptionOrNull(),
                         )
                     }
+                    return@withTorDowntime Result.failure(
+                        IOException(
+                            "DisableNetwork=0 initially failed but recovered on retry",
+                            null,
+                        ),
+                    )
                     // Let SocksPort + DNSPort return before DNSCrypt resume + bridge unpause.
                     delay(SOCKS_AFTER_DISABLE_NETWORK_MS)
                     runtimePorts?.let { ports ->
