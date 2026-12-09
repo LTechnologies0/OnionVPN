@@ -58,15 +58,24 @@ object DnsCryptPathValidator {
         val noTlsTickets = config.contains("tls_disable_session_tickets = true")
         val blockIpv6On = config.contains("block_ipv6 = true")
         val forceTcp = config.contains("force_tcp = true")
+        // dnscrypt-proxy timeout is in SECONDS — must be ≥ Tor SocksTimeout (120s)
+        // so DNSCrypt doesn't abort upstream queries while Tor builds cold circuits.
+        val timeoutVal = Regex("""timeout\s*=\s*([1-9][0-9]*)""").find(config)?.groupValues
+            ?.getOrNull(1)?.toIntOrNull() ?: 0
+        val timeoutOk = timeoutVal >= 120
+        val netprobeVal = Regex("""netprobe_timeout\s*=\s*([1-9][0-9]*)""").find(config)?.groupValues
+            ?.getOrNull(1)?.toIntOrNull() ?: 0
+        val netprobeOk2 = netprobeVal >= 120
         val ok = usesBootstrap && usesNetprobe && ignoresSystemDns && usesProxy && hasListen &&
-            ephemeralKeys && noTlsTickets && blockIpv6On && forceTcp
+            ephemeralKeys && noTlsTickets && blockIpv6On && forceTcp && timeoutOk && netprobeOk2
         return ValidationCheck(
             id = "dnscrypt.config.runtime",
             label = "DNSCrypt config (runtime)",
             status = if (ok) ValidationStatus.Pass else ValidationStatus.Fail,
             detail = "$source: listen=$hasListen bootstrap=$usesBootstrap proxy=$usesProxy " +
                 "ignore_system_dns=$ignoresSystemDns ephemeral=$ephemeralKeys " +
-                "noTlsTickets=$noTlsTickets block_ipv6=true=$blockIpv6On force_tcp=$forceTcp",
+                "noTlsTickets=$noTlsTickets block_ipv6=true=$blockIpv6On force_tcp=$forceTcp " +
+                "timeout_ok=$timeoutOk netprobe_timeout_ok=$netprobeOk2",
             tripsKillSwitch = !ok,
         )
     }
