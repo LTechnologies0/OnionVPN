@@ -2369,7 +2369,7 @@ class TunnelForegroundService : Service() {
         /** Leak checks — catch Private DNS activation sooner without thrashing Tor. */
         private const val VALIDATION_INTERVAL_MS = 45_000L
         private const val TOR_NATIVE_PACKAGE_REBIND_DEBOUNCE_MS = 1_500L
-        private const val VALIDATION_TIMEOUT_MS = 90_000L
+        private const val VALIDATION_TIMEOUT_MS = 120_000L
         /**
          * Bootstrap / validation budget before Connected holds the lock open-ended.
          * Must cover onionmasq bootstrap (240s) + validation + slack.
