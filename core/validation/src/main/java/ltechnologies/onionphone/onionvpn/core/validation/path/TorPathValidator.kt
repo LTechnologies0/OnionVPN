@@ -123,6 +123,11 @@ object TorPathValidator {
         val safeLogging = config.contains("SafeLogging 1")
         val refuseUnknownExits = config.contains("RefuseUnknownExits 1")
         val controlSocket = config.contains("ControlSocket ") && config.contains("CookieAuthentication 1")
+        // SocksTimeout must match Tor SocksTimeout anchor (120s) so SOCKS clients don't
+        // outlive circuit-build capability. Check exact value or via regex for >=120.
+        val socksTimeoutVal = Regex("""SocksTimeout\s*=\s*([1-9][0-9]*)""").find(config)?.groupValues
+            ?.getOrNull(1)?.toIntOrNull() ?: 0
+        val socksTimeoutOk = socksTimeoutVal >= 120
         val socksIsolation = config.contains("IsolateDestAddr") &&
             config.contains("IsolateSOCKSAuth") &&
             config.contains("IsolateClientAddr") &&
@@ -152,7 +157,7 @@ object TorPathValidator {
             hasProbeGroup && keepAliveOnApps && appsNoDestPortStorm &&
             guardsOk && pendingOk &&
             rejectInternal && safeLogging &&
-            refuseUnknownExits && controlSocket
+            refuseUnknownExits && controlSocket && socksTimeoutOk
         return ValidationCheck(
             id = "tor.config.content",
             label = "Tor torrc (runtime)",
@@ -162,7 +167,8 @@ object TorPathValidator {
                 "appsNoDestPort=$appsNoDestPortStorm guards2=$guardsOk pendingOk=$pendingOk " +
                 "SafeSocks0=$safeSocksOff ControlSocket=$controlSocket RejectInternal=$rejectInternal " +
                 "SafeLogging=$safeLogging RefuseUnknownExits=$refuseUnknownExits " +
-                "SocksPolicy=$socksPolicy EntryGuards=$entryGuards Isolation=$socksIsolation" +
+                "SocksPolicy=$socksPolicy EntryGuards=$entryGuards Isolation=$socksIsolation " +
+                "socksTimeoutOk=$socksTimeoutOk ($socksTimeoutVal s)" +
                 (if (socksPort != null) " ports=$socksPort/$dnsPort" else ""),
         )
     }
