@@ -320,7 +320,7 @@ class SocksDnsBootstrapRelay(
                     username = socksUser,
                     password = socksPass,
                     connectTimeoutMs = 15_000,
-                    handshakeTimeoutMs = 60_000,
+                    handshakeTimeoutMs = 120_000,
                 ).resolve(qname)
             }.onSuccess { addr ->
                 val host = addr.hostAddress?.substringBefore('%') ?: return@onSuccess
@@ -419,7 +419,7 @@ class SocksDnsBootstrapRelay(
                     username = socksUser,
                     password = socksPass,
                     connectTimeoutMs = 15_000,
-                    handshakeTimeoutMs = 60_000,
+                    handshakeTimeoutMs = 120_000,
                 ).connect(connectHost, endpoint.port).use { tcp ->
                     if (!running.get()) return null
                     tcp.soTimeout = 25_000
