@@ -208,8 +208,11 @@ object DnsCryptConfigWriter {
             bootstrap_resolvers = ['$bootstrap']
             ignore_system_dns = true
             netprobe_address = '$bootstrap'
-            # dnscrypt-proxy units: seconds (upstream default 60). Cold Tor needs headroom ≤ SocksTimeout.
-            netprobe_timeout = 90
+            # dnscrypt-proxy units: seconds. Must be ≥ timeout (120s) so netprobe
+            # can complete at least one upstream query through cold Tor circuits.
+            # Matches Tor SocksTimeout (120s) — netprobe gives up at the same point
+            # DNSCrypt stops waiting for individual queries.
+            netprobe_timeout = 120
 
             # Local cache cuts repeat lookups over Tor (double-hop DNSCrypt path).
             # Flushed on Tor CLEARDNSCACHE/NEWNYM via DnsCryptProcessManager.clearQueryCache()
