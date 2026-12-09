@@ -374,7 +374,7 @@ class OpenVpnOverTorManager(
             username = TunnelEndpoints.SOCKS_OPENVPN_USER,
             password = TunnelEndpoints.SOCKS_OPENVPN_PASS,
             connectTimeoutMs = 15_000,
-            handshakeTimeoutMs = 60_000,
+            handshakeTimeoutMs = 120_000,
         )
         return try {
             for (host in hosts) {
