@@ -74,10 +74,16 @@ object ExitIpValidator {
             OkHttpClient.Builder()
                 .proxy(proxy)
                 .dns(TorSocksDns)
-                .connectTimeout(45, TimeUnit.SECONDS)
-                .readTimeout(45, TimeUnit.SECONDS)
+                // Tor SocksTimeout anchor (120s): SOCKS CONNECT may build a
+                // cold circuit for the full budget. callTimeout caps the
+                // total (connect + TLS + HTTP) — 60s false-Failed cold
+                // circuits before. Runs concurrently with other validation
+                // checks (TunnelValidator.validateAll), so 120s fits the
+                // outer VALIDATION_TIMEOUT envelope as max(), not sum.
+                .connectTimeout(120, TimeUnit.SECONDS)
+                .readTimeout(120, TimeUnit.SECONDS)
                 .writeTimeout(45, TimeUnit.SECONDS)
-                .callTimeout(60, TimeUnit.SECONDS)
+                .callTimeout(120, TimeUnit.SECONDS)
                 .retryOnConnectionFailure(true)
                 .applyTorClientHardening()
                 .build()

@@ -274,9 +274,8 @@ object TorPathValidator {
                 username = TunnelEndpoints.SOCKS_PROBE_USER,
                 password = TunnelEndpoints.socksProbePass(),
                 connectTimeoutMs = REMOTE_DNS_TIMEOUT_MS,
-                // Must stay under TunnelForegroundService VALIDATION_TIMEOUT — default
-                // Socks5Client handshake (120s) previously cancelled the whole startTunnel
-                // via TimeoutCancellationException on Arti cold circuits.
+                // Parallelized in TunnelValidator.validateAll — full Tor
+                // SocksTimeout budget (see REMOTE_DNS_TIMEOUT_MS).
                 handshakeTimeoutMs = REMOTE_DNS_TIMEOUT_MS,
             ).connect("example.com", 80).use { /* handshake + CONNECT OK */ }
             ValidationCheck(
@@ -357,7 +356,14 @@ object TorPathValidator {
     }
 
     private const val DNS_PORT_TIMEOUT_MS = 15_000
-    private const val REMOTE_DNS_TIMEOUT_MS = 25_000
+    /**
+     * Tor SocksTimeout anchor (120s). These checks run concurrently in
+     * [ltechnologies.onionphone.onionvpn.core.validation.TunnelValidator.validateAll],
+     * so wall time is max(checks) — each gets the full cold-circuit budget.
+     * (Previously 25s/45s sequential workarounds that false-Failed on cold
+     * circuits; the outer VALIDATION_TIMEOUT hard-gate catches overruns.)
+     */
+    private const val REMOTE_DNS_TIMEOUT_MS = 120_000
     /** Hidden-service rendezvous often exceeds clearnet SOCKS CONNECT time. */
-    private const val ONION_CONNECT_TIMEOUT_MS = 45_000
+    private const val ONION_CONNECT_TIMEOUT_MS = 120_000
 }

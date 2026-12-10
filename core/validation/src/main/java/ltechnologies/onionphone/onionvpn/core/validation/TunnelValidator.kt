@@ -3,6 +3,7 @@ package ltechnologies.onionphone.onionvpn.core.validation
 import android.content.Context
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import ltechnologies.onionphone.onionvpn.core.model.DnsResolverMode
 import ltechnologies.onionphone.onionvpn.core.model.TorEngine
@@ -55,30 +56,47 @@ object TunnelValidator {
                 )
                 if (runtimePorts != null) {
                     val plane = OnionVpnService.vpnDataPlane.value
-                    OpTrace.trace("validate", "tor_path")
-                    addAll(
+                    // Network-bound Tor checks run concurrently: sequentially
+                    // they summed past the outer VALIDATION_TIMEOUT (120s),
+                    // which forced sub-anchor handshakes (25s/45s) that
+                    // false-Failed on cold circuits. In parallel the wall
+                    // time is max(checks), so each gets the full Tor
+                    // SocksTimeout budget inside the same outer envelope.
+                    val torPathDeferred = async {
                         TorPathValidator.validate(
                             socksPort = runtimePorts.torProbeSocksPort,
                             dnsPort = runtimePorts.torDnsPort,
                             // Arti/onionmasq: TCP(+UDP) bootstrap adapter, not classic C Tor DNSPort alone.
                             dnsPortIsBootstrapRelay = plane == TunDataPlane.ONIONMASQ ||
                                 torEngine == TorEngine.ARTI,
-                        ),
-                    )
-                    if (includeExitIp) {
-                        OpTrace.trace("validate", "exit_ip")
-                        addAll(
+                        )
+                    }
+                    val exitIpDeferred = if (includeExitIp) {
+                        async {
                             ExitIpValidator.validate(
                                 context = context.applicationContext,
                                 socksPort = runtimePorts.torProbeSocksPort,
-                            ),
-                        )
-                        OpTrace.trace("validate", "onion_hs")
-                        add(
+                            )
+                        }
+                    } else {
+                        null
+                    }
+                    val onionDeferred = if (includeExitIp) {
+                        async(Dispatchers.IO) {
                             TorPathValidator.validateOnionService(
                                 socksPort = runtimePorts.torProbeSocksPort,
-                            ),
-                        )
+                            )
+                        }
+                    } else {
+                        null
+                    }
+                    OpTrace.trace("validate", "tor_path")
+                    addAll(torPathDeferred.await())
+                    if (includeExitIp) {
+                        OpTrace.trace("validate", "exit_ip")
+                        addAll(exitIpDeferred!!.await())
+                        OpTrace.trace("validate", "onion_hs")
+                        add(onionDeferred!!.await())
                     }
                     OpTrace.trace("validate", "dnscrypt_path")
                     addAll(DnsCryptPathValidator.validate(listenPort = runtimePorts.dnsCryptListenPort))
