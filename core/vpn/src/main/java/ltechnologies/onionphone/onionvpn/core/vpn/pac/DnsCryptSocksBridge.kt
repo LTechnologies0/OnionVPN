@@ -154,6 +154,7 @@ class DnsCryptSocksBridge(
             c.tcpNoDelay = true
             val input = DataInputStream(c.getInputStream())
             val output = DataOutputStream(c.getOutputStream())
+            var successReplied = false
             try {
                 // Greeting
                 val ver = input.readUnsignedByte()
@@ -291,6 +292,7 @@ class DnsCryptSocksBridge(
                     return
                 }
                 safeReply(output, REP_SUCCEEDED)
+                successReplied = true
                 joinPipes(pipes, c, remote)
             } catch (e: Exception) {
                 if (isBenignSessionEnd(e)) {
@@ -299,7 +301,8 @@ class DnsCryptSocksBridge(
                     // Avoid "failed" wording — log export classifies that as ERROR.
                     Timber.d("PAC SOCKS bridge session abort: %s", e.javaClass.simpleName)
                 }
-                safeReply(output, REP_GENERAL_FAILURE)
+                // Never append a second CONNECT reply once 0x00 is on the wire.
+                if (!successReplied) safeReply(output, REP_GENERAL_FAILURE)
             }
         }
     }

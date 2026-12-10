@@ -171,8 +171,20 @@ class SocksUidBridge(
             client.tcpNoDelay = true
             val input = DataInputStream(client.getInputStream())
             val output = DataOutputStream(client.getOutputStream())
+            var successReplied = false
             try {
-                negotiateHevAuth(input, output)
+                // Auth failures are terminal AT the auth layer: negotiateHevAuth
+                // has already written its reply ([05 FF] / [01 status]) before
+                // throwing. Handle them here — the outer catch must not append
+                // a CONNECT-format reply onto the greeting/auth stream.
+                try {
+                    negotiateHevAuth(input, output)
+                } catch (e: Exception) {
+                    if (!isBenignClientAbort(e)) {
+                        VpnForwarderDebug.socksLog(e) { "SocksUidBridge hev auth abort" }
+                    }
+                    return
+                }
                 val (host, port) = readConnect(input, output) ?: return
                 val uid = resolveUidForConnect(host, port)
                 if (!ConnectionOwnerResolver.isValidUid(uid)) {
@@ -244,6 +256,7 @@ class SocksUidBridge(
                 // client.getOutputStream() — otherwise Tor→client bytes race the reply
                 // and hev treats TLS as a broken SOCKS header (Speedtest read/SSL timeouts).
                 reply(output, 0x00)
+                successReplied = true
                 // OPSEC: uid only — IsolateSOCKSAuth user + dest fingerprint circuits/activity.
                 Timber.i("SocksUidBridge uid=%d ok", uid)
                 if (!startPipe(client, upstream, slotsAcquired = true)) {
@@ -253,12 +266,16 @@ class SocksUidBridge(
                 handedOff = true
             } catch (e: Exception) {
                 // hev/Happy Eyeballs cancels racing sockets mid-greeting — not a bridge failure.
-                if (isBenignClientAbort(e)) {
-                    runCatching { reply(output, 0x01) }
-                } else {
-                    // Avoid "failed"/"Exception" wording — TunnelLogTree keyword-escalates those.
-                    VpnForwarderDebug.socksLog(e) { "SocksUidBridge client abort" }
-                    runCatching { reply(output, 0x01) }
+                // Never append a CONNECT reply once the 0x00 success reply is
+                // on the wire (two replies = hev SOCKS desync).
+                if (!successReplied) {
+                    if (isBenignClientAbort(e)) {
+                        runCatching { reply(output, 0x01) }
+                    } else {
+                        // Avoid "failed"/"Exception" wording — TunnelLogTree keyword-escalates those.
+                        VpnForwarderDebug.socksLog(e) { "SocksUidBridge client abort" }
+                        runCatching { reply(output, 0x01) }
+                    }
                 }
             }
         } finally {
