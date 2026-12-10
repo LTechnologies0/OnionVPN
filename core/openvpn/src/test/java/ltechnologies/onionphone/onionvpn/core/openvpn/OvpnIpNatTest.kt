@@ -134,6 +134,63 @@ class OvpnIpNatTest {
         )
     }
 
+    /** Data-plane LOW: fresh flows alone must not grow the table unboundedly. */
+    @Test
+    fun flowTableHardCapBoundsFreshFlowsAndKeepsNewest() {
+        OvpnIpNat.setFromIfconfigMsg("10.211.1.173 10.211.1.174 1280 net30")
+        var newest: ByteArray? = null
+        val total = OvpnIpNat.MAX_FLOWS_PER_PROTOCOL + 4
+        repeat(total) { i ->
+            val packet = buildTcpSyn(
+                src = TunnelEndpoints.VPN_CLIENT_ADDRESS,
+                dst = "93.184.216.34",
+                srcPort = 20_000 + i,
+                dstPort = 443,
+            )
+            assertTrue(OvpnIpNat.snatOutbound(packet, packet.size))
+            newest = packet
+        }
+        val (tcpCount, udpCount) = OvpnIpNat.trackedFlowCounts()
+        assertTrue(
+            "tcp flows $tcpCount must be <= cap ${OvpnIpNat.MAX_FLOWS_PER_PROTOCOL}",
+            tcpCount <= OvpnIpNat.MAX_FLOWS_PER_PROTOCOL,
+        )
+        assertEquals(0, udpCount)
+        // The just-seen flow survives its own cap trim.
+        assertTrue(OvpnIpNat.dnatInbound(replyOf(newest!!), newest!!.size))
+    }
+
+    /** Data-plane LOW: idle time alone must not clear the blackhole latch. */
+    @Test
+    fun silenceStaysLatchedWhileIdleUntilDnat() {
+        OvpnIpNat.setFromIfconfigMsg("10.211.1.173 10.211.1.174 1280 net30")
+        val packet = buildTcpSyn(
+            src = TunnelEndpoints.VPN_CLIENT_ADDRESS,
+            dst = "93.184.216.34",
+            srcPort = 50_000,
+            dstPort = 443,
+        )
+        assertTrue(OvpnIpNat.snatOutbound(packet, packet.size))
+        // An hour of app idleness later: still silent (no DNAT evidence).
+        val laterMs = OvpnIpNat.lastSnatWallMs + 3_600_000L
+        assertTrue(OvpnIpNat.isDataPlaneSilent(nowMs = laterMs, silenceMs = 1_000L))
+        // Only an actual DNAT reply clears the latch.
+        assertTrue(OvpnIpNat.dnatInbound(replyOf(packet.copyOf()), packet.size))
+        assertFalse(OvpnIpNat.isDataPlaneSilent(nowMs = laterMs, silenceMs = 1_000L))
+    }
+
+    /** Peer reply for an outbound packet: addresses and ports swapped. */
+    private fun replyOf(outbound: ByteArray): ByteArray {
+        val reply = outbound.copyOf()
+        System.arraycopy(outbound, 12, reply, 16, 4)
+        System.arraycopy(outbound, 16, reply, 12, 4)
+        reply[20] = outbound[22]
+        reply[21] = outbound[23]
+        reply[22] = outbound[20]
+        reply[23] = outbound[21]
+        return reply
+    }
+
     private fun buildUdp(src: String, dst: String, srcPort: Int, dstPort: Int): ByteArray {
         val buf = ByteArray(28) // 20 IP + 8 UDP
         buf[0] = 0x45.toByte()

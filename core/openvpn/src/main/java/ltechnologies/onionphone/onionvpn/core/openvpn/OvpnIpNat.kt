@@ -49,18 +49,26 @@ internal object OvpnIpNat {
 
     fun clear() {
         ovpnClientIp.set(0)
-        tcpFlows.clear()
-        udpFlows.clear()
+        synchronized(tcpFlows) { tcpFlows.clear() }
+        synchronized(udpFlows) { udpFlows.clear() }
         snatRewriteCount = 0
         dnatRewriteCount = 0
         lastSnatWallMs = 0
         lastDnatWallMs = 0
     }
 
+    /** Diagnostic/test visibility into the per-protocol flow-table sizes. */
+    internal fun trackedFlowCounts(): Pair<Int, Int> = tcpFlows.size to udpFlows.size
+
     /**
      * Some OpenVPN peers sometimes accepts outbound SYN then blackholes replies
      * while management still reports CONNECTED + BYTECOUNT (control keepalive).
-     * True when recent SNAT demand has no matching DNAT within [silenceMs].
+     *
+     * Sticky until DNAT resumes (data-plane LOW): once SNAT demand has gone
+     * unanswered for [silenceMs] this stays true while the app is merely idle.
+     * The old "no recent SNAT → not silent" branch let the health monitor
+     * restore Via OVPN into a still-dead peer simply because traffic stopped.
+     * A later DNAT (dnatAt close to/after the last SNAT) is the only recovery.
      */
     fun isDataPlaneSilent(
         nowMs: Long = System.currentTimeMillis(),
@@ -68,8 +76,6 @@ internal object OvpnIpNat {
     ): Boolean {
         val snatAt = lastSnatWallMs
         if (snatAt <= 0L) return false
-        // No recent outbound demand → not a blackhole signal.
-        if (nowMs - snatAt > silenceMs) return false
         val dnatAt = lastDnatWallMs
         return dnatAt <= 0L || snatAt - dnatAt >= silenceMs
     }
@@ -151,8 +157,18 @@ internal object OvpnIpNat {
         val remoteIp = readIpv4(packet, 16)
         val localPort = readPort(packet, ihl)
         val remotePort = readPort(packet, ihl + 2)
-        map[flowKey(remoteIp, remotePort, localPort)] = System.currentTimeMillis()
-        if (map.size > 2_000) trimFlows(map)
+        val key = flowKey(remoteIp, remotePort, localPort)
+        val now = System.currentTimeMillis()
+        synchronized(map) {
+            // Hard cap (data-plane LOW): expired-only trimming let >2000
+            // fresh flows grow the map without bound. Evict (expired first,
+            // then LRU) BEFORE inserting a new key so the cap is a real
+            // bound and the just-seen flow is never its own eviction victim.
+            if (!map.containsKey(key) && map.size >= MAX_FLOWS_PER_PROTOCOL) {
+                trimFlows(map, now, FLOW_TRIM_TARGET_SIZE)
+            }
+            map[key] = now
+        }
     }
 
     private fun hasInboundFlow(packet: ByteArray, length: Int, ihl: Int): Boolean {
@@ -164,8 +180,14 @@ internal object OvpnIpNat {
         val localPort = readPort(packet, ihl + 2)
         val key = flowKey(remoteIp, remotePort, localPort)
         val last = map[key] ?: return false
-        map[key] = System.currentTimeMillis()
-        return System.currentTimeMillis() - last < FLOW_TTL_MS
+        val now = System.currentTimeMillis()
+        if (now - last >= FLOW_TTL_MS) {
+            map.remove(key, last)
+            return false
+        }
+        // Conditional refresh: if cap-trim evicted the entry concurrently,
+        // fail this frame instead of resurrecting the flow with a put.
+        return map.replace(key, last, now)
     }
 
     private fun flowMap(proto: Int): ConcurrentHashMap<Long, Long>? = when (proto) {
@@ -174,12 +196,22 @@ internal object OvpnIpNat {
         else -> null
     }
 
-    private fun trimFlows(map: ConcurrentHashMap<Long, Long>) {
-        val now = System.currentTimeMillis()
+    /**
+     * Drop expired flows; if still above [targetSize], evict least-recently
+     * seen entries until the target is met. Caller holds `synchronized(map)`
+     * (invoked from [rememberOutboundFlow] before inserting a new key).
+     */
+    private fun trimFlows(map: ConcurrentHashMap<Long, Long>, nowMs: Long, targetSize: Int) {
         val it = map.entries.iterator()
         while (it.hasNext()) {
-            if (now - it.next().value > FLOW_TTL_MS) it.remove()
+            if (nowMs - it.next().value > FLOW_TTL_MS) it.remove()
         }
+        val excess = map.size - targetSize
+        if (excess <= 0) return
+        map.entries
+            .sortedBy { it.value }
+            .take(excess)
+            .forEach { (key, lastSeen) -> map.remove(key, lastSeen) }
     }
 
     /**
@@ -286,5 +318,12 @@ internal object OvpnIpNat {
     }
 
     private const val FLOW_TTL_MS = 120_000L
+
+    /** Per-protocol hard cap on tracked SNAT flows (data-plane LOW). */
+    internal const val MAX_FLOWS_PER_PROTOCOL = 4_096
+
+    /** Eviction target once the cap is hit — headroom before the next trim. */
+    private const val FLOW_TRIM_TARGET_SIZE = 3_072
+
     const val DATA_PLANE_SILENCE_MS = 20_000L
 }

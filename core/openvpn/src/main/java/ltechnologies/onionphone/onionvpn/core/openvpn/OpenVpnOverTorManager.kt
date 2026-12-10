@@ -61,6 +61,14 @@ class OpenVpnOverTorManager(
     private var tunPump: OpenVpnTunPump? = null
 
     /**
+     * Serializes [attachDataPlaneTun] against [stop] (data-plane LOW): the
+     * session check and the pump/sink publication must be atomic w.r.t.
+     * teardown, or a stop landing in the gap leaves a dangling pump whose
+     * sink Via-OVPN traffic keeps writing into.
+     */
+    private val dataPlaneLock = Any()
+
+    /**
      * Protect OpenVPN's uplink sockets from the VpnService TUN (PROTECTFD).
      * Loopback SOCKS does not need protect; non-loopback would.
      * Set by [TunnelForegroundService] from [android.net.VpnService.protect].
@@ -138,24 +146,44 @@ class OpenVpnOverTorManager(
      * Attach OpenVPN data-plane end of the OPENTUN socketpair and publish Via OVPN when
      * control is also CONNECTED.
      */
-    fun attachDataPlaneTun(tunFd: ParcelFileDescriptor) {
-        runCatching { tunPump?.stop() }
-        val pump = OpenVpnTunPump(tunFd) { packet, n ->
-            val inject = FirewallBridge.injectToVpnTun
-            if (inject != null) {
-                inject(packet.copyOf(n), n)
-            } else {
-                Timber.w("OVPN inbound dropped — VpnService TUN inject not wired")
+    fun attachDataPlaneTun(tunFd: ParcelFileDescriptor, expectedSessionId: Long) {
+        synchronized(dataPlaneLock) {
+            // Re-validate INSIDE the lock (data-plane LOW): stop() bumps the
+            // session under the same lock, so a stale OPENTUN callback either
+            // completes fully before teardown (and is cleaned up by it) or
+            // lands here after it and must close its fd and go away.
+            if (!isCurrentSession(expectedSessionId) || !running.get()) {
+                runCatching { tunFd.close() }
+                Timber.w("OVPN OPENTUN attach rejected — stale session, fd closed")
+                return
             }
+            runCatching { tunPump?.stop() }
+            tunPump = null
+            FirewallBridge.ovpnPacketSink = null
+            dataPlaneReady.set(false)
+            val pump = try {
+                OpenVpnTunPump(tunFd) { packet, n ->
+                    val inject = FirewallBridge.injectToVpnTun
+                    if (inject != null) {
+                        inject(packet.copyOf(n), n)
+                    } else {
+                        Timber.w("OVPN inbound dropped — VpnService TUN inject not wired")
+                    }
+                }
+            } catch (error: Exception) {
+                runCatching { tunFd.close() }
+                Timber.e(error, "OVPN OPENTUN pump create failed — fd closed, Via OVPN stays down")
+                return
+            }
+            tunPump = pump
+            FirewallBridge.ovpnPacketSink = OvpnPacketSink { packet, length ->
+                pump.offerOutbound(packet, length)
+            }
+            dataPlaneReady.set(true)
+            pump.start()
+            publishUpState("data plane attached (OPENTUN socketpair)")
+            Timber.i("OpenVPN-over-Tor data plane attached")
         }
-        tunPump = pump
-        pump.start()
-        FirewallBridge.ovpnPacketSink = OvpnPacketSink { packet, length ->
-            pump.offerOutbound(packet, length)
-        }
-        dataPlaneReady.set(true)
-        publishUpState("data plane attached (OPENTUN socketpair)")
-        Timber.i("OpenVPN-over-Tor data plane attached")
     }
 
     /**
@@ -242,11 +270,9 @@ class OpenVpnOverTorManager(
             sockFile = managementSockFile,
             protectSocket = protect,
             onDataPlaneReady = { fd ->
-                if (!isCurrentSession(sid)) {
-                    runCatching { fd.close() }
-                    return@OpenVpnAndroidManagement
-                }
-                attachDataPlaneTun(fd)
+                // attachDataPlaneTun re-validates the session under
+                // dataPlaneLock and closes the fd itself when stale.
+                attachDataPlaneTun(fd, sid)
             },
             onControlConnected = {
                 if (!isCurrentSession(sid)) return@OpenVpnAndroidManagement
@@ -335,16 +361,22 @@ class OpenVpnOverTorManager(
     }
 
     fun stop() {
-        sessionId.incrementAndGet()
         val wasUp = FirewallBridge.openVpnOverTorUp
-        running.set(false)
-        controlConnected.set(false)
-        dataPlaneReady.set(false)
-        dataPlaneHealthy.set(true)
-        setUpFlag(false)
-        FirewallBridge.ovpnPacketSink = null
-        runCatching { tunPump?.stop() }
-        tunPump = null
+        synchronized(dataPlaneLock) {
+            // Invalidate the session and tear the data plane down atomically
+            // w.r.t. attachDataPlaneTun (data-plane LOW): an attach either
+            // finished before this block (cleaned up below) or observes the
+            // bumped session after it and closes its own fd.
+            sessionId.incrementAndGet()
+            running.set(false)
+            controlConnected.set(false)
+            dataPlaneReady.set(false)
+            dataPlaneHealthy.set(true)
+            setUpFlag(false)
+            FirewallBridge.ovpnPacketSink = null
+            runCatching { tunPump?.stop() }
+            tunPump = null
+        }
         OvpnIpNat.clear()
         runCatching { androidMgmt?.stop() }
         androidMgmt = null
