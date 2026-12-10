@@ -84,6 +84,31 @@ class FirewallVerdictCachesTest {
         )
     }
 
+    /** LOW: a delayed TEMPORARY-expiry forget must not delete a re-created entry. */
+    @Test
+    fun staleStampForgetLeavesRecreatedEntry() {
+        val firstStamp = caches.rememberFlow(5L, FirewallVerdict.ALLOW_TOR, "dest.example.com", tupleKey = 6L)
+        // Flow forgotten and re-created (later session / reused tuple).
+        val secondStamp = caches.rememberFlow(5L, FirewallVerdict.DENY, "dest.example.com", tupleKey = 6L)
+        caches.forgetFlowIfStamp(5L, 6L, firstStamp)
+        assertEquals(FirewallVerdict.DENY, caches.flowCache[5L])
+        assertEquals(FirewallVerdict.DENY, caches.flowCache[6L])
+        // The current stamp still forgets.
+        caches.forgetFlowIfStamp(5L, 6L, secondStamp)
+        assertNull(caches.flowCache[5L])
+        assertNull(caches.flowCache[6L])
+    }
+
+    /** LOW: clearAll between schedule and firing also invalidates the stamp. */
+    @Test
+    fun stampSurvivesClearAllAsStale() {
+        val firstStamp = caches.rememberFlow(7L, FirewallVerdict.ALLOW_TOR, "dest.example.com")
+        caches.clearAll()
+        caches.rememberFlow(7L, FirewallVerdict.DENY, "dest.example.com")
+        caches.forgetFlowIfStamp(7L, null, firstStamp)
+        assertEquals(FirewallVerdict.DENY, caches.flowCache[7L])
+    }
+
     /** M3: decision cache likewise bounded under an all-DENY flood. */
     @Test
     fun decisionCacheBoundedUnderAllDenyFlood() {

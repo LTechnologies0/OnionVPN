@@ -1,6 +1,7 @@
 package ltechnologies.onionphone.onionvpn.firewall.engine
 
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import ltechnologies.onionphone.onionvpn.core.model.FirewallVerdict
 
 /**
@@ -23,6 +24,18 @@ internal class FirewallVerdictCaches {
     private val flowKeyDest = ConcurrentHashMap<Long, String>()
     private val decisionKeyDest = ConcurrentHashMap<Long, String>()
 
+    /**
+     * key → remember-stamp (data-plane LOW): each [rememberFlow] call mints a
+     * fresh monotonically increasing stamp for the keys it writes. Delayed
+     * expiry (TEMPORARY rules) captures its stamp and may only forget entries
+     * still carrying it — a timer firing after the entry was forgotten and
+     * re-created (new session, reused ephemeral tuple) must not delete the
+     * live entry. Guarded by [flowStampLock] vs. [rememberFlow].
+     */
+    private val flowStamps = ConcurrentHashMap<Long, Long>()
+    private val flowStampSeq = AtomicLong(0L)
+    private val flowStampLock = Any()
+
     fun clearAll() {
         flowCache.clear()
         decisionCache.clear()
@@ -30,6 +43,7 @@ internal class FirewallVerdictCaches {
         destFlowKeys.clear()
         flowKeyDest.clear()
         decisionKeyDest.clear()
+        flowStamps.clear()
     }
 
     fun invalidateDestination(dest: String) {
@@ -41,6 +55,7 @@ internal class FirewallVerdictCaches {
         }
         destFlowKeys.remove(needle)?.forEach { key ->
             flowCache.remove(key)
+            flowStamps.remove(key)
             flowKeyDest.remove(key)
         }
     }
@@ -51,9 +66,27 @@ internal class FirewallVerdictCaches {
         if (tupleKey != null && tupleKey != flowKey) forgetFlowKey(tupleKey)
     }
 
+    /**
+     * Stamp-guarded forget for delayed expiry (TEMPORARY rules): removes the
+     * flow/tuple entries ONLY if they still carry [stamp] from the
+     * [rememberFlow] that scheduled the expiry. A re-created entry (new
+     * stamp) survives a stale timer firing into a later session.
+     */
+    fun forgetFlowIfStamp(flowKey: Long, tupleKey: Long?, stamp: Long) {
+        synchronized(flowStampLock) {
+            if (flowStamps[flowKey] == stamp) forgetFlowKey(flowKey)
+            if (tupleKey != null && tupleKey != flowKey && flowStamps[tupleKey] == stamp) {
+                forgetFlowKey(tupleKey)
+            }
+        }
+    }
+
     private fun forgetFlowKey(key: Long) {
-        flowCache.remove(key)
-        removeFlowKey(key)
+        synchronized(flowStampLock) {
+            flowCache.remove(key)
+            flowStamps.remove(key)
+            removeFlowKey(key)
+        }
     }
 
     fun rememberDecision(
@@ -69,15 +102,25 @@ internal class FirewallVerdictCaches {
         trimDecisionCache()
     }
 
+    /**
+     * @return the stamp minted for this write — delayed-expiry callers pass
+     * it to [forgetFlowIfStamp] so they can only forget THIS entry.
+     */
     fun rememberFlow(
         flowKey: Long,
         verdict: FirewallVerdict,
         matchDest: String? = null,
         tupleKey: Long? = null,
-    ) {
-        flowCache[flowKey] = verdict
-        if (tupleKey != null && tupleKey != flowKey) {
-            flowCache[tupleKey] = verdict
+    ): Long {
+        val stamp = synchronized(flowStampLock) {
+            val minted = flowStampSeq.incrementAndGet()
+            flowCache[flowKey] = verdict
+            flowStamps[flowKey] = minted
+            if (tupleKey != null && tupleKey != flowKey) {
+                flowCache[tupleKey] = verdict
+                flowStamps[tupleKey] = minted
+            }
+            minted
         }
         if (matchDest != null) {
             val dest = matchDest.lowercase()
@@ -89,6 +132,7 @@ internal class FirewallVerdictCaches {
         if (flowCache.size > MAX_FLOW_CACHE) {
             trimFlowCache()
         }
+        return stamp
     }
 
     /** Test/diagnostics: live dest-index shell counts (must not accumulate empties). */
@@ -142,6 +186,7 @@ internal class FirewallVerdictCaches {
             val e = it.next()
             if (matches(e.value)) {
                 removeFlowKey(e.key)
+                flowStamps.remove(e.key)
                 it.remove()
                 removed++
             }

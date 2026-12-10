@@ -753,13 +753,20 @@ class InteractiveFirewallEngine @Inject constructor(
         // findRule still honors the TEMPORARY until expiresAt; flowCache covers this TCP only.
         val live = coerceLiveOvpn(effective, prefs)
         if (ruleScope == FirewallRuleScope.TEMPORARY) {
-            caches.rememberFlow(answered.flowKey, live, answered.matchDest, answered.tupleKey)
+            // Stamp the write (data-plane LOW): the delayed forget below may
+            // only drop THIS entry. If the flow was forgotten and re-created
+            // meanwhile (later session / reused ephemeral tuple), the stale
+            // timer must not delete the live entry.
+            val entryStamp = caches.rememberFlow(
+                answered.flowKey, live, answered.matchDest, answered.tupleKey,
+            )
             val flowKeyToDrop = answered.flowKey
             val tupleKeyToDrop = answered.tupleKey
             val delayMs = ((expires ?: 0L) - System.currentTimeMillis()).coerceAtLeast(0L)
             mainHandler.postDelayed({
-                // Only this TCP flow (+ SYN tuple alias) — not whole dest.
-                caches.forgetFlow(flowKeyToDrop, tupleKeyToDrop)
+                // Only this TCP flow (+ SYN tuple alias) — not whole dest,
+                // and only if it is still the entry this answer created.
+                caches.forgetFlowIfStamp(flowKeyToDrop, tupleKeyToDrop, entryStamp)
                 rules.updateAndGet { list -> list.filterNot { it.isExpired() } }
                 scope.launch { rulesStore.removeWhere { it.isExpired() } }
             }, delayMs)
