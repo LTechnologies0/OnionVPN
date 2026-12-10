@@ -33,11 +33,20 @@ internal class TorControlTransport(
     private val onReaderEnded: () -> Unit,
 ) {
     private val commandLock = Any()
-    private var socket: LocalSocket? = null
-    private var reader: BufferedReader? = null
-    private var writer: BufferedWriter? = null
-    private var readerThread: Thread? = null
+    @Volatile private var socket: LocalSocket? = null
+    @Volatile private var reader: BufferedReader? = null
+    @Volatile private var writer: BufferedWriter? = null
+    @Volatile private var readerThread: Thread? = null
     private val running = AtomicBoolean(false)
+
+    /**
+     * Session generation (control audit #4): bumped on every teardown. A
+     * reader thread may only mutate shared transport state (running flag,
+     * pending-reply failure, ended callback) while its captured generation
+     * is still current — a stale reader waking after reopen must not kill
+     * the new connection's in-flight command.
+     */
+    private val generation = java.util.concurrent.atomic.AtomicLong(0L)
 
     private val replyLock = Any()
     private var replyBuffer: MutableList<String>? = null
@@ -137,11 +146,22 @@ internal class TorControlTransport(
 
     /** Tears down socket/reader; fails any in-flight command. */
     fun closeQuietly() {
+        // Invalidate the current reader generation FIRST (control audit
+        // #4): the old thread's finally must not touch the next session.
+        generation.incrementAndGet()
         running.set(false)
         failPending(IOException("control disconnected"))
         closeStreams()
-        readerThread?.interrupt()
+        val t = readerThread
         readerThread = null
+        if (t != null && t !== Thread.currentThread()) {
+            t.interrupt()
+            // Bounded join (audit #4): reopen must not start a new reader
+            // while the old one can still wake and compete for the new
+            // socket's lines. Streams are already closed, so the join
+            // returns promptly in practice.
+            runCatching { t.join(READER_JOIN_TIMEOUT_MS) }
+        }
     }
 
     /** Closes writer/reader/socket and clears fields. Caller handles pending-reply state. */
@@ -165,10 +185,16 @@ internal class TorControlTransport(
     }
 
     private fun startReader() {
+        // Capture this session's reader + generation (control audit #4):
+        // the loop must never re-read the `reader` FIELD (a stale thread
+        // would silently switch to the new socket and compete with the
+        // new reader for its lines).
+        val localReader = reader ?: return
+        val gen = generation.get()
         readerThread = Thread({
             try {
-                while (running.get()) {
-                    val line = reader?.readLine() ?: break
+                while (running.get() && generation.get() == gen) {
+                    val line = localReader.readLine() ?: break
                     // Async demux (control audit #1): a `650 `-prefixed line
                     // INSIDE a `250+…` data block is body data (circuit/
                     // stream ID 650), not an async reply — the old check ran
@@ -177,7 +203,17 @@ internal class TorControlTransport(
                     // under replyLock; dispatch outside it.
                     val inData = synchronized(replyLock) { inMultilineData }
                     if (isAsyncDemuxLine(line, inData)) {
-                        onAsyncPayload(line.substring(4))
+                        // Per-event guard (control audit #4): a throwing
+                        // callback drops THIS event, never the connection.
+                        try {
+                            onAsyncPayload(line.substring(4))
+                        } catch (cbError: Exception) {
+                            Timber.w(
+                                cbError,
+                                "Tor control async callback failed (%s) — event dropped",
+                                cbError.javaClass.simpleName,
+                            )
+                        }
                         continue
                     }
                     var capExceeded = false
@@ -218,23 +254,32 @@ internal class TorControlTransport(
                         // (reconnect on next use); the waiting command was
                         // already failed with the cap error above. Done
                         // outside replyLock so closeStreams can't race it.
-                        Timber.w("Tor control reply exceeded cap — tearing down stream")
-                        running.set(false)
-                        closeStreams()
+                        // Stale generation (audit #4): never close the NEW
+                        // session's streams — just exit this loop.
+                        if (generation.get() == gen) {
+                            Timber.w("Tor control reply exceeded cap — tearing down stream")
+                            running.set(false)
+                            closeStreams()
+                        }
                         break
                     }
                 }
             } catch (error: Exception) {
-                if (running.get()) {
+                if (running.get() && generation.get() == gen) {
                     Timber.w(error, "Tor control reader stopped")
                     runCatching {
                         onAsyncPayload("NOTICE ERR control reader: ${error.javaClass.simpleName}: ${error.message}")
                     }
                 }
             } finally {
-                running.set(false)
-                onReaderEnded()
-                failPending(IOException("control reader ended"))
+                // Generation guard (audit #4): a stale reader must not
+                // clear `running`, fire onReaderEnded, or fail the NEW
+                // session's pending command after a reopen.
+                if (generation.get() == gen) {
+                    running.set(false)
+                    onReaderEnded()
+                    failPending(IOException("control reader ended"))
+                }
             }
         }, "tor-control-reader").apply {
             isDaemon = true
@@ -245,6 +290,9 @@ internal class TorControlTransport(
     companion object {
         /** Cap multiline GETINFO bodies so a hostile/buggy Tor cannot OOM the app. */
         private const val MAX_REPLY_LINES = 8_192
+
+        /** Bounded join for the old reader on teardown (audit #4). */
+        private const val READER_JOIN_TIMEOUT_MS = 2_000L
 
         /**
          * True when [line] is an async `650` reply to demultiplex now.
