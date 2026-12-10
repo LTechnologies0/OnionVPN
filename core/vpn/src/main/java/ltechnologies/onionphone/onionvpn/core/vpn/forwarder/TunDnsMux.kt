@@ -666,6 +666,16 @@ class TunDnsMux(
         }
     }
 
+    /**
+     * Point a pooled stub socket at exactly one upstream. disconnect() first:
+     * the socket alternates between the DNSCrypt stub and the Tor DNSPort.
+     * Throws on failure — callers fail the query closed (outer catch drops).
+     */
+    private fun DatagramSocket.connectStub(host: InetAddress, port: Int) {
+        disconnect()
+        connect(host, port)
+    }
+
     private fun handleDnsQuery(packet: ByteArray, length: Int, tunOut: FileOutputStream) {
         if (!running.get()) return
         try {
@@ -747,6 +757,10 @@ class TunDnsMux(
 
             val socket = scratch.socket()
             socket.soTimeout = DNS_TIMEOUT_MS
+            // Connected stub (data-plane H2): the kernel then drops replies
+            // not from this exact upstream address:port — a local app flooding
+            // the ephemeral loopback port can no longer match on TXID alone.
+            socket.connectStub(upstreamHost, upstreamPort)
             socket.send(
                 DatagramPacket(
                     packet,
@@ -772,7 +786,12 @@ class TunDnsMux(
                     socket.receive(response)
                 } catch (_: java.net.SocketTimeoutException) {
                     break
+                } catch (_: java.net.PortUnreachableException) {
+                    continue // ICMP consumed; keep waiting for a real reply until deadline
                 }
+                // Belt-and-braces sender check (kernel already filters on the
+                // connected socket): only the exact upstream may answer.
+                if (response.address != upstreamHost || response.port != upstreamPort) continue
                 if (expectId < 0 || response.length < 2) continue
                 val respId =
                     ((scratch.responseBuf[0].toInt() and 0xff) shl 8) or
@@ -793,6 +812,7 @@ class TunDnsMux(
                 scratch.resetSocket()
                 val retrySock = scratch.socket()
                 retrySock.soTimeout = DNS_RETRY_TIMEOUT_MS
+                retrySock.connectStub(upstreamHost, upstreamPort)
                 retrySock.send(
                     DatagramPacket(
                         packet,
@@ -812,7 +832,10 @@ class TunDnsMux(
                         retrySock.receive(response)
                     } catch (_: java.net.SocketTimeoutException) {
                         break
+                    } catch (_: java.net.PortUnreachableException) {
+                        continue
                     }
+                    if (response.address != upstreamHost || response.port != upstreamPort) continue
                     if (expectId < 0 || response.length < 2) continue
                     val respId =
                         ((scratch.responseBuf[0].toInt() and 0xff) shl 8) or
@@ -838,14 +861,16 @@ class TunDnsMux(
             val parsedReply = DnsPacketParser.parse(scratch.responseBuf, 0, response.length)
             val queryName = qname?.takeIf { it.isNotEmpty() }
             val replyName = parsedReply?.qname?.takeIf { it.isNotEmpty() }
-            // Bind learned mappings to the response's own QNAME: only attribute
-            // A-records to the query name when the response echoes that same
-            // name (case-insensitive). A spoofed/misbehaving upstream matching
-            // the TXID must not poison DnsHostnameCache under the query name —
-            // SocksUidBridge pins CONNECTs to cached IPs. (Same policy as
-            // SocksDnsBootstrapRelay.bindDohResponse.) Mismatched replies are
+            // Bind learned mappings to the response's own QNAME: attribute
+            // A-records ONLY when the response echoes the query name exactly
+            // (case-insensitive) — in all cases, no exceptions for QNAME-less
+            // replies (data-plane H2: TXID-only binding let a spoofed reply
+            // pin a victim hostname to an attacker IP until TTL expiry).
+            // SocksUidBridge pins CONNECTs to cached IPs, so learning is the
+            // security-critical step. (Same policy as
+            // SocksDnsBootstrapRelay.bindDohResponse.) Unbound replies are
             // still forwarded verbatim to the app below; we just don't learn.
-            val nameBound = queryName == null || replyName == null ||
+            val nameBound = queryName != null && replyName != null &&
                 queryName.equals(replyName, ignoreCase = true)
             val hostForCache = if (nameBound) queryName ?: replyName else null
             if (hostForCache != null && parsedReply != null && parsedReply.aRecords.isNotEmpty()) {

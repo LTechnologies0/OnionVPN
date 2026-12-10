@@ -58,6 +58,10 @@ object DnsCryptResolver {
         val query = buildQuery(qid, host)
         val stub = InetAddress.getByName(dnsCryptHost)
         DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { socket ->
+            // Connected stub (data-plane H2): kernel drops replies from any
+            // other loopback port — TXID+QNAME checks below are then
+            // defense-in-depth, not the only line against local spoofing.
+            socket.connect(stub, dnsCryptPort)
             socket.send(DatagramPacket(query, query.size, stub, dnsCryptPort))
             // Deadline loop (was single-shot receive): stray/mismatched packets
             // are ignored and we keep waiting until the budget expires, so one
@@ -71,7 +75,15 @@ object DnsCryptResolver {
                 }
                 socket.soTimeout = remainingMs.toInt().coerceAtLeast(1)
                 val resp = DatagramPacket(buf, buf.size)
-                socket.receive(resp) // SocketTimeoutException propagates at deadline
+                try {
+                    socket.receive(resp) // SocketTimeoutException propagates at deadline
+                } catch (_: java.net.PortUnreachableException) {
+                    continue // ICMP consumed; stub may still come up within budget
+                }
+                if (resp.address != stub || resp.port != dnsCryptPort) {
+                    Timber.d("DNSCrypt reply from unexpected sender — ignore")
+                    continue
+                }
                 val len = resp.length
                 if (len < 12) continue
                 val respId = ((buf[0].toInt() and 0xff) shl 8) or (buf[1].toInt() and 0xff)

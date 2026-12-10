@@ -208,6 +208,38 @@ class DnsCryptResolverTest {
         }
     }
 
+    /**
+     * Data-plane H2: a reply with correct TXID+QR+QNAME but from a DIFFERENT
+     * source port (local-app spoof of the loopback stub socket) must never be
+     * accepted — the resolver socket is connect()ed to the stub, so the
+     * kernel drops it and the lookup times out at the deadline.
+     */
+    @Test(expected = java.net.SocketTimeoutException::class)
+    fun ignoresReplyFromWrongSourcePort() {
+        val executor = Executors.newSingleThreadExecutor()
+        DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { stub ->
+            DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { spoof ->
+                val port = stub.localPort
+                executor.execute {
+                    val buf = ByteArray(512)
+                    val packet = DatagramPacket(buf, buf.size)
+                    stub.soTimeout = 5_000
+                    stub.receive(packet)
+                    val id = ((buf[0].toInt() and 0xff) shl 8) or (buf[1].toInt() and 0xff)
+                    // Perfect answer, wrong sender: different source port.
+                    val evil = buildResp(id, "example.com", byteArrayOf(1, 2, 3, 4), qr = true)
+                    spoof.send(DatagramPacket(evil, evil.size, packet.address, packet.port))
+                }
+                try {
+                    DnsCryptResolver.resolveIpv4("example.com", "127.0.0.1", port, timeoutMs = 1_200)
+                } finally {
+                    executor.shutdownNow()
+                    executor.awaitTermination(2, TimeUnit.SECONDS)
+                }
+            }
+        }
+    }
+
     /** Build a DNS response: header + question + one A answer (unless anCount=0). */
     private fun buildResp(
         id: Int,

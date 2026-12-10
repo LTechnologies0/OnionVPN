@@ -53,6 +53,19 @@ class DnsHostnameCacheTest {
         assertEquals("5.6.7.8", DnsHostnameCache.ipv4ForHostname("cdn.example.com"))
     }
 
+    /** Data-plane H2: learned TTLs clamp to 1h (was 10 years — poison durability). */
+    @Test
+    fun learnedTtlClampedToOneHour() {
+        assertEquals(
+            1_000L + 3_600_000L,
+            DnsHostnameCache.clampedExpiresAtMs(1_000L, 315_576_000_000L),
+        )
+        assertEquals(1_000L + 5_000L, DnsHostnameCache.clampedExpiresAtMs(1_000L, 5_000L))
+        // TTL<=0 is already expired at `now` (pins nothing).
+        assertEquals(1_000L, DnsHostnameCache.clampedExpiresAtMs(1_000L, 0L))
+        assertEquals(1_000L, DnsHostnameCache.clampedExpiresAtMs(1_000L, -1L))
+    }
+
     @Test
     fun livePinStillWinsOverLaterAnswer() {
         DnsHostnameCache.put("1.2.3.4", "cdn.example.com", ttlMs = 60_000L)

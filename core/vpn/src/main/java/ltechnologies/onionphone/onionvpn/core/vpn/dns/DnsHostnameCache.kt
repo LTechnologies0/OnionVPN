@@ -59,8 +59,7 @@ object DnsHostnameCache {
         val now = System.currentTimeMillis()
         val expiresAtMs = when {
             ttlMs == null -> 0L
-            ttlMs <= 0L -> now // already expired — learning a TTL=0 record pins nothing
-            else -> now + ttlMs.coerceAtMost(MAX_TTL_MS)
+            else -> clampedExpiresAtMs(now, ttlMs)
         }
         val previousEntry = ipToHost.put(ip, HostEntry(host, expiresAtMs))
         val previous = previousEntry?.host
@@ -114,6 +113,15 @@ object DnsHostnameCache {
 
     private fun isExpired(expiresAtMs: Long, nowMs: Long): Boolean =
         expiresAtMs != 0L && nowMs >= expiresAtMs
+
+    /**
+     * Expiry for a learned TTL: TTL<=0 is already expired (pins nothing);
+     * positive TTLs clamp to [MAX_TTL_MS] so a spoofed/misbehaving answer
+     * cannot pin a hostname for years (data-plane H2 — was 10 years).
+     * Explicit null-TTL pins (Automap allocator) never reach here.
+     */
+    internal fun clampedExpiresAtMs(nowMs: Long, ttlMs: Long): Long =
+        if (ttlMs <= 0L) nowMs else nowMs + ttlMs.coerceAtMost(MAX_TTL_MS)
 
     fun clear() {
         ipToHost.clear()
@@ -180,8 +188,12 @@ object DnsHostnameCache {
 
     private const val MAX_ENTRIES = 4_096
     private const val TRIM_BUDGET = 256
-    /** Upper bound clamp for record TTLs (10 years) — overflow-proofing now+ttl. */
-    private const val MAX_TTL_MS = 315_576_000_000L
+    /**
+     * Upper bound clamp for learned record TTLs (1 hour). Long legit TTLs
+     * (>1h) simply re-learn on the next answer; the clamp bounds how long a
+     * poisoned/misbehaving answer can pin a hostname (was 10 years, H2).
+     */
+    private const val MAX_TTL_MS = 3_600_000L
     /** Mirrors [OnionAutomapAllocator] MAX_ALLOCATIONS — Automap memory bound. */
     private const val MAX_AUTOMAP_ENTRIES = 65_536
     private const val MAX_AUTOMAP_SCAN = 4_096
