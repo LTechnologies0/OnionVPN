@@ -1109,7 +1109,10 @@ class TunDnsMux(
          */
         private const val DNS_TIMEOUT_MS = 120_000
         private const val DNS_RETRY_TIMEOUT_MS = 25_000
-        private const val DNS_RESPONSE_CAP = 2048
+        // 4096 (EDNS max) — 2048 silently truncated larger replies in the
+        // receive buffer (unparseable forward + TC-from-truncated-buffer),
+        // parity with SocksDnsBootstrapRelay / TorDnsResolve UDP caps.
+        private const val DNS_RESPONSE_CAP = 4096
         private const val EMPTY_READ_BASE_NS = 200_000L // 0.2ms base, exponential cap ~51ms
         private val DNS_CORE_THREADS =
             Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
