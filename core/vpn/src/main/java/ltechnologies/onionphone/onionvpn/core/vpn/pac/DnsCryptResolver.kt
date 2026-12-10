@@ -1,16 +1,16 @@
 package ltechnologies.onionphone.onionvpn.core.vpn.pac
 
-import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
-import java.io.DataInputStream
 import java.io.DataOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.net.UnknownHostException
-import java.util.concurrent.atomic.AtomicInteger
+import java.security.SecureRandom
 import ltechnologies.onionphone.onionvpn.core.model.TorNetPolicy
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
+import ltechnologies.onionphone.onionvpn.core.vpn.dns.DnsPacketParser
 import timber.log.Timber
 
 /**
@@ -20,7 +20,7 @@ import timber.log.Timber
  * Rejects private/loopback/CGNAT A answers (DNS rebinding / LAN SSRF via PAC).
  */
 object DnsCryptResolver {
-    private val queryId = AtomicInteger(1)
+    private val random = SecureRandom()
 
     /**
      * Bridge CONNECT-path budget for loopback stub lookups. The 120s default
@@ -51,23 +51,65 @@ object DnsCryptResolver {
         if (!TorNetPolicy.isValidClearnetHostname(host)) {
             throw IllegalArgumentException("invalid clearnet hostname: $host")
         }
-        val qid = queryId.getAndIncrement() and 0xffff
+        // Random TXID (was sequential from 1): the stub socket is loopback UDP
+        // with an ephemeral port visible in /proc/net/udp to any local app —
+        // a predictable ID made stub-answer spoofing (rebinding) trivial.
+        val qid = random.nextInt(0x10000)
         val query = buildQuery(qid, host)
+        val stub = InetAddress.getByName(dnsCryptHost)
         DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { socket ->
-            socket.soTimeout = timeoutMs
-            socket.send(
-                DatagramPacket(
-                    query,
-                    query.size,
-                    InetAddress.getByName(dnsCryptHost),
-                    dnsCryptPort,
-                ),
-            )
-            val buf = ByteArray(2048)
-            val resp = DatagramPacket(buf, buf.size)
-            socket.receive(resp)
-            return parseARecord(buf, resp.length, qid)
-                ?: throw UnknownHostException("DNSCrypt: no routable A for $host")
+            socket.send(DatagramPacket(query, query.size, stub, dnsCryptPort))
+            // Deadline loop (was single-shot receive): stray/mismatched packets
+            // are ignored and we keep waiting until the budget expires, so one
+            // spoofed or late packet cannot fail an otherwise healthy lookup.
+            val deadlineNs = System.nanoTime() + timeoutMs * 1_000_000L
+            val buf = ByteArray(4096)
+            while (true) {
+                val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) {
+                    throw SocketTimeoutException("DNSCrypt stub timeout (${timeoutMs}ms) for $host")
+                }
+                socket.soTimeout = remainingMs.toInt().coerceAtLeast(1)
+                val resp = DatagramPacket(buf, buf.size)
+                socket.receive(resp) // SocketTimeoutException propagates at deadline
+                val len = resp.length
+                if (len < 12) continue
+                val respId = ((buf[0].toInt() and 0xff) shl 8) or (buf[1].toInt() and 0xff)
+                if (respId != qid) {
+                    Timber.d("DNSCrypt reply id mismatch — ignore")
+                    continue
+                }
+                val flagsHi = buf[2].toInt() and 0xff
+                if (flagsHi and 0x80 == 0) {
+                    Timber.d("DNSCrypt non-response packet — ignore")
+                    continue
+                }
+                if (flagsHi and 0x02 != 0) {
+                    throw UnknownHostException("DNSCrypt: truncated response (TC) for $host")
+                }
+                val rcode = buf[3].toInt() and 0x0f
+                if (rcode != 0) {
+                    throw UnknownHostException("DNSCrypt: rcode=$rcode for $host")
+                }
+                val parsed = DnsPacketParser.parse(buf, 0, len)
+                    ?: throw UnknownHostException("DNSCrypt: malformed response for $host")
+                val echoName = parsed.qname?.let { TorNetPolicy.normalizeHostname(it) }
+                if (echoName != host || parsed.qtype != QTYPE_A) {
+                    Timber.d("DNSCrypt reply question mismatch — ignore")
+                    continue
+                }
+                // First routable A wins; blackholed answers (rebinding/LAN) are
+                // skipped, and an all-blackholed/NODATA reply is definitive.
+                for (addrStr in parsed.aRecords) {
+                    val ipInt = TunnelEndpoints.parseIpv4Literal(addrStr) ?: continue
+                    if (TorNetPolicy.mustBlackholeIpv4Destination(ipInt)) {
+                        Timber.d("DNSCrypt A blackholed — skip (rebinding/LAN)")
+                        continue
+                    }
+                    return InetAddress.getByName(addrStr)
+                }
+                throw UnknownHostException("DNSCrypt: no routable A for $host")
+            }
         }
     }
 
@@ -93,60 +135,5 @@ object DnsCryptResolver {
         return out.toByteArray()
     }
 
-    private fun parseARecord(buf: ByteArray, length: Int, expectId: Int): InetAddress? {
-        if (length < 12) return null
-        val input = DataInputStream(ByteArrayInputStream(buf, 0, length))
-        val id = input.readUnsignedShort()
-        if (id != expectId) {
-            Timber.d("DNSCrypt reply id mismatch expect=$expectId got=$id — reject")
-            return null
-        }
-        input.readUnsignedShort() // flags
-        val qd = input.readUnsignedShort().coerceAtMost(TorNetPolicy.MAX_DNS_QDCOUNT)
-        val an = input.readUnsignedShort().coerceAtMost(TorNetPolicy.MAX_DNS_ANSWERS)
-        input.readUnsignedShort() // NS
-        input.readUnsignedShort() // AR
-        repeat(qd) { skipName(input); input.skipBytes(4) }
-        repeat(an) {
-            skipName(input)
-            val type = input.readUnsignedShort()
-            input.readUnsignedShort() // class
-            input.readInt() // TTL
-            val rdLen = input.readUnsignedShort()
-            if (type == 1 && rdLen == 4) {
-                val addr = ByteArray(4)
-                input.readFully(addr)
-                val ipInt = ((addr[0].toInt() and 0xff) shl 24) or
-                    ((addr[1].toInt() and 0xff) shl 16) or
-                    ((addr[2].toInt() and 0xff) shl 8) or
-                    (addr[3].toInt() and 0xff)
-                if (TorNetPolicy.mustBlackholeIpv4Destination(ipInt)) {
-                    Timber.d("DNSCrypt A blackholed — skip (rebinding/LAN)")
-                } else {
-                    return InetAddress.getByAddress(addr)
-                }
-            } else {
-                input.skipBytes(rdLen)
-            }
-        }
-        return null
-    }
-
-    private fun skipName(input: DataInputStream) {
-        var jumps = 0
-        while (true) {
-            val len = input.readUnsignedByte()
-            when {
-                len == 0 -> return
-                len and 0xC0 == 0xC0 -> {
-                    input.readUnsignedByte()
-                    return
-                }
-                else -> {
-                    if (++jumps > 16) throw java.io.IOException("DNS name jump limit")
-                    input.skipBytes(len)
-                }
-            }
-        }
-    }
+    private const val QTYPE_A = 1
 }
