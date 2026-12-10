@@ -336,17 +336,14 @@ class DomainReputationRepository @Inject constructor(
                 .build(),
         )
         activeCall.set(call)
-        SocksJavaProxyAuth.withProbe(socksPort) {
-            val response = try {
-                call.execute()
-            } finally {
-                activeCall.compareAndSet(call, null)
-            }
-            response.use {
-                if (!it.isSuccessful) {
-                    throw IllegalStateException("HTTP ${it.code} for $url")
-                }
-                val body = it.body ?: throw IllegalStateException("empty body for $url")
+        try {
+            SocksJavaProxyAuth.withProbe(socksPort) {
+                call.execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw IllegalStateException("HTTP ${response.code} for $url")
+                    }
+                    val body = response.body
+                        ?: throw IllegalStateException("empty body for $url")
                 if (body.contentLength() > MAX_BLOCKLIST_BYTES) {
                     throw IllegalStateException("blocklist too large (declared) for $url")
                 }
@@ -373,7 +370,13 @@ class DomainReputationRepository @Inject constructor(
                     runCatching { dest.delete() }
                     throw e
                 }
+                }
             }
+        } finally {
+            // Cleared only after the body copy completes: tunnel-down
+            // cancellation (onTorUnavailable -> activeCall.cancel()) must
+            // be able to abort the bulk transfer, not just execute().
+            activeCall.compareAndSet(call, null)
         }
     }
 
