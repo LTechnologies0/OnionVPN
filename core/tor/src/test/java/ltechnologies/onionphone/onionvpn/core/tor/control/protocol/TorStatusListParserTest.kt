@@ -46,7 +46,11 @@ class TorStatusListParserTest {
         assertEquals("u10087", TunnelEndpoints.socksUserForUid(10087))
         assertEquals("p10087", TunnelEndpoints.socksPassForUid(10087))
         assertEquals(10087, TunnelEndpoints.uidFromSocksUser("u10087"))
-        assertEquals(TunnelEndpoints.SOCKS_UNKNOWN_USER, TunnelEndpoints.socksUserForUid(-1))
+        // Unknown-UID tokens must never be minted (shared-identity footgun) —
+        // callers fail closed instead.
+        runCatching { TunnelEndpoints.socksUserForUid(-1) }
+            .exceptionOrNull()
+            .also { assertTrue(it is IllegalArgumentException) }
         assertNull(TunnelEndpoints.uidFromSocksUser("dnscrypt"))
         assertEquals(10087, TunnelEndpoints.uidFromSocksUser("u10087-n3"))
         assertEquals("u10087-n2", TunnelEndpoints.socksUserForUid(10087, epoch = 2))

@@ -238,12 +238,15 @@ object TunnelEndpoints {
     }
 
     fun socksUserForUid(uid: Int, epoch: Int = appSocksNymEpoch): String {
-        if (uid < 0) return SOCKS_UNKNOWN_USER
+        // Never mint the shared "uunknown" token: all unknown-UID apps would
+        // merge onto one Tor stream identity (and the sidecar accepts it).
+        // Callers must fail closed on unknown UID before reaching here.
+        require(uid >= 0) { "socksUserForUid requires valid uid, got $uid" }
         return if (epoch > 0) "u$uid-n$epoch" else "u$uid"
     }
 
     fun socksPassForUid(uid: Int, epoch: Int = appSocksNymEpoch): String {
-        if (uid < 0) return SOCKS_UNKNOWN_PASS
+        require(uid >= 0) { "socksPassForUid requires valid uid, got $uid" }
         return if (epoch > 0) "p$uid-n$epoch" else "p$uid"
     }
 
