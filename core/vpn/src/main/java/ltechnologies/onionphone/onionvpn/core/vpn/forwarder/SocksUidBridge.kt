@@ -679,8 +679,14 @@ class SocksUidBridge(
         private const val MAX_INFLIGHT_CONNECT = 96
         /** One thread per pipe half; Speedtest download alone can want 8–16×2 streams. */
         private const val MAX_PIPE_THREADS = 256
-        /** Two slots per CONNECT (each direction). */
-        private const val MAX_PIPE_HALF_SLOTS = 512
+        /**
+         * Two slots per CONNECT (each direction). MUST equal [MAX_PIPE_THREADS]:
+         * the SynchronousQueue pool has one thread per half, so admitting more
+         * half-slots than threads let flow #129 pass the slot check, receive a
+         * 0x00 success reply, then die on executor rejection (RST) — the exact
+         * race the pre-acquired slots exist to eliminate.
+         */
+        private const val MAX_PIPE_HALF_SLOTS = MAX_PIPE_THREADS
         /** Match C Tor SocksTimeout (120s) — Arti cold circuits regularly exceed 25s. */
         private const val BRIDGE_HANDSHAKE_MS = 120_000
         private val ipv4Scratch = ThreadLocal.withInitial { ByteArray(4) }
