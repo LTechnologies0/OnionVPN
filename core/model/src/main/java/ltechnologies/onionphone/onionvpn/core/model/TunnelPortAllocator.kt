@@ -15,6 +15,14 @@ import java.net.ServerSocket
  * - [torDnsCryptSocksPort] DNSCrypt upstream (SessionGroup DNSCRYPT)
  * - [torProbeSocksPort] exit-IP / SOCKS5A probes (SessionGroup PROBE)
  * Distinct SocksPorts ⇒ incompatible proxy-address isolation profiles.
+ *
+ * Allocation is ADVISORY (probe-and-release TOCTOU): a port is proven free
+ * only at the probe instant; another process may claim it before the real
+ * listener (Tor/DNSCrypt native, in-process relays) binds. Consumers must
+ * therefore treat a native bind failure as a start failure and retry the
+ * tunnel start — [allocate] runs fresh on every start, and in-process
+ * listeners (e.g. SocksTcpRelay) reset their running state on bind throw,
+ * so a retry reallocates unblocked.
  */
 object TunnelPortAllocator {
     private const val MIN_PORT = 10240
@@ -48,7 +56,9 @@ object TunnelPortAllocator {
 
     private fun allocateTcpPort(exclude: MutableSet<Int>): Int {
         repeat(MAX_ATTEMPTS) {
-            val port = ServerSocket(0).use { socket -> socket.localPort }
+            // Probe bound to loopback, like every real consumer listener.
+            val port = ServerSocket(0, 1, InetAddress.getByName(TunnelEndpoints.LOOPBACK))
+                .use { socket -> socket.localPort }
             if (port in exclude || port !in MIN_PORT..MAX_PORT) return@repeat
             exclude.add(port)
             return port
@@ -58,7 +68,8 @@ object TunnelPortAllocator {
 
     private fun allocateUdpPort(exclude: MutableSet<Int>): Int {
         repeat(MAX_ATTEMPTS) {
-            val port = DatagramSocket(0).use { socket -> socket.localPort }
+            val port = DatagramSocket(0, InetAddress.getByName(TunnelEndpoints.LOOPBACK))
+                .use { socket -> socket.localPort }
             if (port in exclude || port !in MIN_PORT..MAX_PORT) return@repeat
             exclude.add(port)
             return port
@@ -69,19 +80,38 @@ object TunnelPortAllocator {
     /** DNSCrypt listens on TCP and UDP on the same loopback port. */
     private fun allocateTcpUdpPort(exclude: MutableSet<Int>): Int {
         repeat(MAX_ATTEMPTS) {
-            val port = ServerSocket(0).use { socket -> socket.localPort }
-            if (port in exclude || port !in MIN_PORT..MAX_PORT) return@repeat
-            if (!canBindUdp(port)) return@repeat
-            exclude.add(port)
-            return port
+            // Hold the TCP probe socket open while checking UDP so the pair
+            // is proven free simultaneously (still released before return —
+            // advisory TOCTOU remains, see class doc).
+            val probe = ServerSocket()
+            val port = try {
+                probe.bind(
+                    InetSocketAddress(InetAddress.getByName(TunnelEndpoints.LOOPBACK), 0),
+                )
+                probe.localPort
+            } catch (e: Exception) {
+                runCatching { probe.close() }
+                throw IOException("Failed to probe a free TCP/UDP port", e)
+            }
+            try {
+                if (port in exclude || port !in MIN_PORT..MAX_PORT) return@repeat
+                if (!canBindUdp(port)) return@repeat
+                exclude.add(port)
+                return port
+            } finally {
+                runCatching { probe.close() }
+            }
         }
         throw IOException("Failed to allocate a free TCP/UDP port after $MAX_ATTEMPTS attempts")
     }
 
     private fun canBindUdp(port: Int): Boolean {
         return try {
+            // No reuseAddress: the probe must reflect what a plain bind by
+            // DNSCrypt would get. SO_REUSEADDR let the probe succeed on
+            // ports another UDP socket already held, handing out a port
+            // the real listener then fails to bind.
             DatagramSocket(null).use { socket ->
-                socket.reuseAddress = true
                 socket.bind(
                     InetSocketAddress(InetAddress.getByName(TunnelEndpoints.LOOPBACK), port),
                 )

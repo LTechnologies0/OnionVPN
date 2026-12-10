@@ -32,6 +32,32 @@ class TorEnginePortAllocatorTest {
     }
 
     @Test
+    fun allocationsAreDistinctInRangeAndDnsCryptPortReusable() {
+        repeat(3) {
+            val ports = TunnelPortAllocator.allocate(TorEngine.LITTLE_T)
+            val all = listOf(
+                ports.torSocksPort,
+                ports.torDnsCryptSocksPort,
+                ports.torProbeSocksPort,
+                ports.torOpenVpnSocksPort,
+                ports.torHttpTunnelPort,
+                ports.torDnsPort,
+                ports.dnsCryptListenPort,
+            )
+            assertEquals(all.toString(), all.size, all.distinct().size)
+            assertTrue(all.all { it in 10240..65535 })
+            // Advisory allocation: the DNSCrypt TCP+UDP port must be bindable
+            // right after allocation (probe without reuseAddress).
+            java.net.ServerSocket(ports.dnsCryptListenPort, 1, java.net.InetAddress.getByName("127.0.0.1"))
+                .use { socket -> assertEquals(ports.dnsCryptListenPort, socket.localPort) }
+            java.net.DatagramSocket(
+                ports.dnsCryptListenPort,
+                java.net.InetAddress.getByName("127.0.0.1"),
+            ).use { socket -> assertEquals(ports.dnsCryptListenPort, socket.localPort) }
+        }
+    }
+
+    @Test
     fun fromPreference_defaultsToLittleT() {
         assertEquals(TorEngine.LITTLE_T, TorEngine.fromPreference(null))
         assertEquals(TorEngine.LITTLE_T, TorEngine.fromPreference("nope"))
