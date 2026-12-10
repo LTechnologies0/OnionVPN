@@ -5,7 +5,6 @@ import timber.log.Timber
 
 internal object VpnForwarderDebug {
     private const val TAG_SOCKS = "SocksUidBridge"
-    private const val TAG_UID = "UidIsolatingTunForwarder"
 
     @JvmStatic
     inline fun socksLog(message: () -> String) {
@@ -21,17 +20,4 @@ internal object VpnForwarderDebug {
         }
     }
 
-    @JvmStatic
-    inline fun uidLog(message: () -> String) {
-        if (Log.isLoggable(TAG_UID, Log.DEBUG)) {
-            Timber.tag(TAG_UID).d(message())
-        }
-    }
-
-    @JvmStatic
-    inline fun uidLog(throwable: Throwable, message: () -> String) {
-        if (Log.isLoggable(TAG_UID, Log.DEBUG)) {
-            Timber.tag(TAG_UID).d(throwable, message())
-        }
-    }
 }

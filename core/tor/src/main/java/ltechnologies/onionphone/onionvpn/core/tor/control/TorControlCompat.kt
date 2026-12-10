@@ -341,7 +341,7 @@ object TorControlCompat {
             littleT = "Per-UID SOCKS username → separate circuits (KeepAliveIsolateSOCKSAuth)",
             arti = ArtiBehavior.EQUIVALENT,
             parity = Parity.SEMANTIC_1_1,
-            artiImpl = "UidIsolatingTunForwarder sends u{uid} SOCKS auth on shared Arti SocksPort",
+            artiImpl = "SocksUidBridge sends u{uid}/p{uid} SOCKS auth on shared Arti SocksPort",
             docs = "arti-client 0.36.0 isolation::StreamIsolation / IsolationToken; " +
                 "Arti SOCKS proxy maps username/password to stream isolation",
         ),
