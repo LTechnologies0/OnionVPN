@@ -675,12 +675,16 @@ class TunDnsMux(
             )
             // Shared ThreadLocal socket can still hold a late reply from a prior timeout —
             // only accept responses whose DNS ID matches this query (prevents Automap/cache poison).
+            // DatagramPacket.receive() shrinks packet.length to bytes received;
+            // restore full capacity before every receive so a short stale
+            // packet cannot truncate the matching response.
             val response = DatagramPacket(scratch.responseBuf, scratch.responseBuf.size)
             val deadlineNs = System.nanoTime() + DNS_TIMEOUT_MS * 1_000_000L
             var matched = false
             while (System.nanoTime() < deadlineNs) {
                 val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
                 socket.soTimeout = remainingMs.toInt().coerceAtMost(DNS_TIMEOUT_MS)
+                response.setLength(scratch.responseBuf.size)
                 try {
                     socket.receive(response)
                 } catch (_: java.net.SocketTimeoutException) {
@@ -720,6 +724,7 @@ class TunDnsMux(
                     val remainingMs =
                         ((retryDeadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
                     retrySock.soTimeout = remainingMs.toInt().coerceAtMost(DNS_RETRY_TIMEOUT_MS)
+                    response.setLength(scratch.responseBuf.size)
                     try {
                         retrySock.receive(response)
                     } catch (_: java.net.SocketTimeoutException) {

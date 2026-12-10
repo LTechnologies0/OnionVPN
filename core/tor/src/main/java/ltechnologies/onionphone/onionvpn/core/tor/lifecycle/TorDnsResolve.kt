@@ -48,6 +48,9 @@ object TorDnsResolve {
             while (System.nanoTime() < deadlineNs) {
                 val remaining = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
                 sock.soTimeout = remaining.toInt()
+                // receive() shrinks resp.length — restore capacity so a
+                // wrong-TXID packet cannot truncate the valid response.
+                resp.setLength(buf.size)
                 try {
                     sock.receive(resp)
                 } catch (_: java.net.SocketTimeoutException) {
