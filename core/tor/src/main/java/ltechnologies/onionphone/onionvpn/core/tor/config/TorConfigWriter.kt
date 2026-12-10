@@ -187,13 +187,20 @@ object TorConfigWriter {
                 "SessionGroup=${TunnelEndpoints.SESSION_GROUP_PROBE} $SOCKS_ISOLATION_MAX " +
                 "IPv6Traffic",
         )
-        appendLine(
-            "SOCKSPort ${TunnelEndpoints.LOOPBACK}:$openVpnSocksPort " +
-                // socks-extensions: one long TCP CONNECT; IsolateSOCKSAuth + KeepAlive
-                // (prop 368) so soft-restarts reuse the OPENVPN circuit.
-                "SessionGroup=${TunnelEndpoints.SESSION_GROUP_OPENVPN} $SOCKS_ISOLATION_MAX " +
-                "IPv6Traffic KeepAliveIsolateSOCKSAuth",
-        )
+        // Torrc audit #11: OVPN listener only when OpenVPN-over-Tor is
+        // enabled (default off; toggling requires restart, so the torrc
+        // is regenerated with the pref). An always-open extra loopback
+        // SOCKS listener served no consumer when disabled. Readiness
+        // checks thread the same pref (TorReadiness.includeOpenVpnSocks).
+        if (preferences.openVpnOverTorEnabled) {
+            appendLine(
+                "SOCKSPort ${TunnelEndpoints.LOOPBACK}:$openVpnSocksPort " +
+                    // socks-extensions: one long TCP CONNECT; IsolateSOCKSAuth + KeepAlive
+                    // (prop 368) so soft-restarts reuse the OPENVPN circuit.
+                    "SessionGroup=${TunnelEndpoints.SESSION_GROUP_OPENVPN} $SOCKS_ISOLATION_MAX " +
+                    "IPv6Traffic KeepAliveIsolateSOCKSAuth",
+            )
+        }
         appendLine(
             "DNSPort ${TunnelEndpoints.LOOPBACK}:$dnsPort " +
                 "SessionGroup=${TunnelEndpoints.SESSION_GROUP_DNS} IsolateDestAddr",

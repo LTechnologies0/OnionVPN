@@ -19,7 +19,10 @@ class TorConfigWriterTest {
             openVpnSocksPort = 6666,
             httpTunnelPort = 5555,
             dnsPort = 4444,
-            preferences = TunnelPreferences(torMaxCircuitDirtinessSec = 600),
+            preferences = TunnelPreferences(
+                torMaxCircuitDirtinessSec = 600,
+                openVpnOverTorEnabled = true,
+            ),
         )
 
         assertTrue(torrc.contains("SOCKSPort ${TunnelEndpoints.LOOPBACK}:1111"))
@@ -351,6 +354,26 @@ class TorConfigWriterTest {
         )
         assertEquals(listOf("StrictNodes 1"), strictLines(withExclude))
         assertTrue(withExclude.contains("ExcludeNodes {ru}"))
+    }
+
+    /** Torrc audit #11: OVPN SOCKSPort emitted only when OVPN-over-Tor enabled. */
+    @Test
+    fun ovpnSocksPort_emittedOnlyWhenEnabled() {
+        val disabled = TorConfigWriter.write(
+            dataDirectory = "/tmp/tor",
+            openVpnSocksPort = 6666,
+            preferences = TunnelPreferences(openVpnOverTorEnabled = false),
+        )
+        assertFalse(disabled.contains("SessionGroup=${TunnelEndpoints.SESSION_GROUP_OPENVPN}"))
+        assertFalse(disabled.contains("SOCKSPort ${TunnelEndpoints.LOOPBACK}:6666"))
+
+        val enabled = TorConfigWriter.write(
+            dataDirectory = "/tmp/tor",
+            openVpnSocksPort = 6666,
+            preferences = TunnelPreferences(openVpnOverTorEnabled = true),
+        )
+        assertTrue(enabled.contains("SOCKSPort ${TunnelEndpoints.LOOPBACK}:6666"))
+        assertTrue(enabled.contains("SessionGroup=${TunnelEndpoints.SESSION_GROUP_OPENVPN}"))
     }
 
     /** Control audit #3: PID ownership emitted only when a PID is supplied. */

@@ -135,25 +135,30 @@ object TorReadiness {
      * [ltechnologies.onionphone.onionvpn.core.vpn.forwarder.ArtiSocksRoleMux] (chicken-egg
      * deadlock / 180s timeout). Use [isPrimarySocksReady] for Arti.
      */
-    fun assertSocksPortsReady(ports: TunnelRuntimePorts) {
+    fun assertSocksPortsReady(ports: TunnelRuntimePorts, includeOpenVpnSocks: Boolean = true) {
         OpTrace.debug(
             "tor",
             "assertSocksPortsReady socks=${ports.torSocksPort} " +
                 "dnscrypt=${ports.torDnsCryptSocksPort} probe=${ports.torProbeSocksPort} " +
-                "ovpn=${ports.torOpenVpnSocksPort}",
+                "ovpn=${if (includeOpenVpnSocks) ports.torOpenVpnSocksPort.toString() else "off"}",
         )
         assertSocksReady(ports.torSocksPort)
         assertSocksReady(ports.torDnsCryptSocksPort)
         assertSocksReady(ports.torProbeSocksPort)
-        assertSocksReady(ports.torOpenVpnSocksPort)
+        // Torrc audit #11: torrc only opens the OVPN listener when
+        // OpenVPN-over-Tor is enabled — probing it otherwise would
+        // never succeed and stall the bootstrap wait.
+        if (includeOpenVpnSocks) {
+            assertSocksReady(ports.torOpenVpnSocksPort)
+        }
     }
 
     /** @see assertSocksPortsReady */
-    fun areSocksPortsReady(ports: TunnelRuntimePorts): Boolean =
+    fun areSocksPortsReady(ports: TunnelRuntimePorts, includeOpenVpnSocks: Boolean = true): Boolean =
         isSocksReady(ports.torSocksPort) &&
             isSocksReady(ports.torDnsCryptSocksPort) &&
             isSocksReady(ports.torProbeSocksPort) &&
-            isSocksReady(ports.torOpenVpnSocksPort)
+            (!includeOpenVpnSocks || isSocksReady(ports.torOpenVpnSocksPort))
 
     /**
      * Native Tor/Arti SOCKS only (not DNSCrypt/probe role-mux listen ports).
@@ -168,9 +173,9 @@ object TorReadiness {
      *
      * @throws Exception from the first failing probe
      */
-    fun assertAllListenersReady(ports: TunnelRuntimePorts) {
+    fun assertAllListenersReady(ports: TunnelRuntimePorts, includeOpenVpnSocks: Boolean = true) {
         OpTrace.info("tor", "assertAllListenersReady dns=${ports.torDnsPort}")
-        assertSocksPortsReady(ports)
+        assertSocksPortsReady(ports, includeOpenVpnSocks)
         assertDnsPortReady(ports.torDnsPort)
         OpTrace.info("tor", "all Tor listeners ready")
     }

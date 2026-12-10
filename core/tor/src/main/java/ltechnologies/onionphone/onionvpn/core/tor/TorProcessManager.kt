@@ -1455,8 +1455,12 @@ class TorProcessManager(
                     (st.circuitEstablished && st.enoughDirInfo)
 
                 // SOCKS accepts early; probe often without treating failures as fatal.
+                // Torrc audit #11: OVPN listener exists only when enabled.
                 if (!socksReady) {
-                    socksReady = TorReadiness.areSocksPortsReady(ports)
+                    socksReady = TorReadiness.areSocksPortsReady(
+                        ports,
+                        includeOpenVpnSocks = preferences.openVpnOverTorEnabled,
+                    )
                 }
 
                 // DNSPort answers only after enough dir info — never probe before bootDone
