@@ -59,17 +59,29 @@ internal class TorControlTransport(
             throw IOException("Control socket missing: ${controlSocketPath.absolutePath}")
         }
         val sock = LocalSocket()
-        sock.connect(
-            LocalSocketAddress(
-                controlSocketPath.absolutePath,
-                LocalSocketAddress.Namespace.FILESYSTEM,
-            ),
-        )
-        socket = sock
-        reader = BufferedReader(InputStreamReader(sock.inputStream, StandardCharsets.US_ASCII))
-        writer = BufferedWriter(OutputStreamWriter(sock.outputStream, StandardCharsets.US_ASCII))
-        running.set(true)
-        startReader()
+        try {
+            sock.connect(
+                LocalSocketAddress(
+                    controlSocketPath.absolutePath,
+                    LocalSocketAddress.Namespace.FILESYSTEM,
+                ),
+            )
+            socket = sock
+            reader = BufferedReader(InputStreamReader(sock.inputStream, StandardCharsets.US_ASCII))
+            writer = BufferedWriter(OutputStreamWriter(sock.outputStream, StandardCharsets.US_ASCII))
+            running.set(true)
+            startReader()
+        } catch (e: Exception) {
+            // Connect/stream setup failed before the transport owned the
+            // socket — close it here; assigning fields first could also
+            // leave a half-open transport that only the next open() cleans.
+            runCatching { sock.close() }
+            socket = null
+            reader = null
+            writer = null
+            running.set(false)
+            throw e
+        }
     }
 
     /**

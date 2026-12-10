@@ -64,13 +64,23 @@ internal class OpenVpnAndroidManagement(
         sockFile.parentFile?.mkdirs()
         if (sockFile.exists()) sockFile.delete()
         val local = LocalSocket()
-        local.bind(
-            LocalSocketAddress(
-                sockFile.absolutePath,
-                LocalSocketAddress.Namespace.FILESYSTEM,
-            ),
-        )
-        server = LocalServerSocket(local.fileDescriptor)
+        try {
+            local.bind(
+                LocalSocketAddress(
+                    sockFile.absolutePath,
+                    LocalSocketAddress.Namespace.FILESYSTEM,
+                ),
+            )
+            // LocalServerSocket takes ownership of the fd — after this line
+            // `local` must NOT be closed separately (double-close).
+            server = LocalServerSocket(local.fileDescriptor)
+        } catch (e: Exception) {
+            // Bind/construct failed before any owner existed — close the
+            // bare LocalSocket fd instead of leaking it per failed start.
+            runCatching { local.close() }
+            server = null
+            throw e
+        }
         running.set(true)
         listeningLatch.countDown()
         thread = thread(name = "onionvpn-ovpn-mgmt", isDaemon = true) {

@@ -57,18 +57,18 @@ class Socks5Client(
     fun connect(destHost: String, destPort: Int): Socket {
         Timber.v("SOCKS5 CONNECT via socks dest_len=%d port=%d", destHost.length, destPort)
         val socket = openAuthedSocket()
-        val input = DataInputStream(socket.getInputStream())
-        val output = DataOutputStream(socket.getOutputStream())
         try {
+            val input = DataInputStream(socket.getInputStream())
+            val output = DataOutputStream(socket.getOutputStream())
             writeDestinationRequest(output, CMD_CONNECT, destHost, destPort)
             armRemainingTimeout(socket)
             readSocksReply(input, "CONNECT")
+            // Streaming payload — no idle read deadline on the tunnel pipe.
+            socket.soTimeout = 0
         } catch (e: Exception) {
             runCatching { socket.close() }
             throw wrapHandshake(e)
         }
-        // Streaming payload — no idle read deadline on the tunnel pipe.
-        socket.soTimeout = 0
         return socket
     }
 
@@ -122,23 +122,38 @@ class Socks5Client(
             "SOCKS5 credentials must be 1..255 bytes (RFC 1929)"
         }
         val socket = Socket()
-        val protectFn = protect
-        if (protectFn == null && !isLoopback(proxyHost)) {
+        try {
+            val protectFn = protect
+            if (protectFn == null && !isLoopback(proxyHost)) {
+                throw IOException("VpnService.protect not wired for non-loopback SOCKS")
+            }
+            val protectedOk = protectFn?.invoke(socket) ?: true
+            if (!protectedOk && !isLoopback(proxyHost)) {
+                throw IOException("VpnService.protect failed for SOCKS")
+            }
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(proxyHost, proxyPort), connectTimeoutMs)
+        } catch (e: Exception) {
+            // Setup (protect/connect) failed before the socket reached the
+            // handshake try below — it has no owner yet, so close it here
+            // instead of leaking the fd on every failed attempt.
             runCatching { socket.close() }
-            throw IOException("VpnService.protect not wired for non-loopback SOCKS")
+            throw e
         }
-        val protectedOk = protectFn?.invoke(socket) ?: true
-        if (!protectedOk && !isLoopback(proxyHost)) {
-            runCatching { socket.close() }
-            throw IOException("VpnService.protect failed for SOCKS")
-        }
-        socket.tcpNoDelay = true
-        socket.connect(InetSocketAddress(proxyHost, proxyPort), connectTimeoutMs)
         // One cumulative deadline for greeting + auth + reply (see armRemainingTimeout).
-        handshakeDeadlineNs = System.nanoTime() + handshakeTimeoutMs * 1_000_000L
-        armRemainingTimeout(socket)
-        val input = DataInputStream(socket.getInputStream())
-        val output = DataOutputStream(socket.getOutputStream())
+        // Arm + stream creation can also throw before the handshake try —
+        // same close-on-failure treatment (socket still unowned here).
+        val input: DataInputStream
+        val output: DataOutputStream
+        try {
+            handshakeDeadlineNs = System.nanoTime() + handshakeTimeoutMs * 1_000_000L
+            armRemainingTimeout(socket)
+            input = DataInputStream(socket.getInputStream())
+            output = DataOutputStream(socket.getOutputStream())
+        } catch (e: Exception) {
+            runCatching { socket.close() }
+            throw wrapHandshake(e)
+        }
 
         try {
             output.write(byteArrayOf(0x05, 0x01, 0x02))
