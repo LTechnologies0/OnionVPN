@@ -412,8 +412,12 @@ class SocksAuthInjectingRelay(
             val ver = input.readUnsignedByte()
             if (ver != 0x05) throw IOException("SOCKS greeting ver=$ver")
             val nMethods = input.readUnsignedByte()
-            if (nMethods < 1 || nMethods > 255) {
-                throw IOException("SOCKS bad nmethods=$nMethods")
+            if (nMethods < 1) {
+                // Zero offered methods: RFC 1928 requires 0xFF (no acceptable
+                // methods), not a silent close. (>255 impossible: readUnsignedByte.)
+                output.write(byteArrayOf(0x05, 0xFF.toByte()))
+                output.flush()
+                throw IOException("SOCKS bad nmethods=0")
             }
             var offersNoAuth = false
             var offersUserPass = false

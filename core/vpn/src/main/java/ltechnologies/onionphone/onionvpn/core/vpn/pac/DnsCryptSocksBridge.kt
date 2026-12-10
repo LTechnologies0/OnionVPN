@@ -160,7 +160,18 @@ class DnsCryptSocksBridge(
                 val ver = input.readUnsignedByte()
                 if (ver != 0x05) throw IOException("not SOCKS5")
                 val nMethods = input.readUnsignedByte()
-                input.skipBytes(nMethods)
+                // Parse the offered set (exact reads — skipBytes may partial-skip).
+                // Reply NO AUTH only if actually offered (RFC 1928 §3); else 0xFF.
+                var offersNoAuth = false
+                repeat(nMethods) {
+                    if (input.readUnsignedByte() == 0x00) offersNoAuth = true
+                }
+                if (!offersNoAuth) {
+                    output.writeByte(0x05)
+                    output.writeByte(0xFF)
+                    output.flush()
+                    return
+                }
                 // No auth — PAC clients rarely send IsolateSOCKSAuth credentials.
                 output.writeByte(0x05)
                 output.writeByte(0x00)
