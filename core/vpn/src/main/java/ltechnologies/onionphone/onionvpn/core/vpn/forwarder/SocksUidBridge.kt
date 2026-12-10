@@ -66,6 +66,10 @@ class SocksUidBridge(
     private val denyLogSample = AtomicLong(0)
     private val peerFallbackSample = AtomicLong(0)
     private val pipeSlots = Semaphore(MAX_PIPE_HALF_SLOTS)
+    /** Live session sockets — closed by [stop] so blocked reads unblock (interrupt alone cannot). */
+    private val liveSockets = java.util.Collections.newSetFromMap(
+        java.util.concurrent.ConcurrentHashMap<Socket, Boolean>(),
+    )
 
     val isRunning: Boolean get() = running.get()
     val boundPort: Int get() = listenPort
@@ -117,6 +121,7 @@ class SocksUidBridge(
             while (!acceptServer.isClosed) {
                 try {
                     val client = acceptServer.accept()
+                    liveSockets.add(client)
                     // Snapshot peer UID at accept time — after pool dequeue the
                     // peer may have disconnected and /proc resolution would miss.
                     val peerUid = runCatching {
@@ -125,6 +130,7 @@ class SocksUidBridge(
                     try {
                         clientExecutor.execute { handleClient(client, peerUid) }
                     } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        liveSockets.remove(client)
                         runCatching { client.close() }
                     }
                 } catch (_: SocketException) {
@@ -156,10 +162,18 @@ class SocksUidBridge(
             runCatching { t.join(2_000L) }
         }
         acceptThread = null
+        // Close live session sockets first: shutdownNow() interrupts do not
+        // unblock socket reads, so idle pipe threads would otherwise linger
+        // past teardown holding slots/fds and relaying on the old upstream.
+        liveSockets.forEach { runCatching { it.close() } }
+        liveSockets.clear()
         clientExecutor.shutdownNow()
         pipeExecutor.shutdownNow()
         runCatching { clientExecutor.awaitTermination(2, TimeUnit.SECONDS) }
         runCatching { pipeExecutor.awaitTermination(2, TimeUnit.SECONDS) }
+        // Catch any socket registered concurrently with the first sweep.
+        liveSockets.forEach { runCatching { it.close() } }
+        liveSockets.clear()
         TcpFlowUidIndex.clear()
         Timber.i("SocksUidBridge stopped")
         MemoryHygiene.afterHeavyWork("socks_uid_bridge_stop")
@@ -167,6 +181,7 @@ class SocksUidBridge(
 
     private fun handleClient(client: Socket, peerUid: Int) {
         var handedOff = false
+        var upstreamSocket: Socket? = null
         try {
             if (!isTrustedBridgePeer(client, peerUid)) {
                 VpnForwarderDebug.socksLog { "SocksUidBridge reject non-local peer" }
@@ -255,6 +270,8 @@ class SocksUidBridge(
                     pipeSlots.release(2)
                     throw e
                 }
+                upstreamSocket = upstream
+                liveSockets.add(upstream)
                 // Clear read deadline for the bidirectional pipe (Tor cells can idle >60s).
                 client.soTimeout = 0
                 upstream.soTimeout = 0
@@ -287,6 +304,11 @@ class SocksUidBridge(
         } finally {
             if (!handedOff) {
                 runCatching { client.close() }
+                liveSockets.remove(client)
+                upstreamSocket?.let { up ->
+                    runCatching { up.close() }
+                    liveSockets.remove(up)
+                }
             }
         }
     }
@@ -599,6 +621,8 @@ class SocksUidBridge(
             runCatching { upstream.shutdownOutput() }
             runCatching { client.close() }
             runCatching { upstream.close() }
+            liveSockets.remove(client)
+            liveSockets.remove(upstream)
         }
         // Half-close semantics: EOF/error in one direction only FINs the peer
         // and bounds the reverse direction with an idle drain timeout. Both

@@ -76,6 +76,10 @@ class SocksDnsBootstrapRelay(
     private var udpThread: Thread? = null
     private var tcpThread: Thread? = null
     private var pool = newPool()
+    /** Live TCP/upstream sockets — closed by [stop] so blocked reads unblock (interrupt alone cannot). */
+    private val liveSockets = java.util.Collections.newSetFromMap(
+        java.util.concurrent.ConcurrentHashMap<Socket, Boolean>(),
+    )
 
     fun start() {
         stop()
@@ -151,8 +155,15 @@ class SocksDnsBootstrapRelay(
         tcpThread?.interrupt()
         udpThread = null
         tcpThread = null
+        // Close live session sockets first: shutdownNow() interrupts do not
+        // unblock socket reads, so accepted TCP clients (and raw-SSL
+        // upstreams) would otherwise linger past teardown.
+        liveSockets.forEach { runCatching { it.close() } }
+        liveSockets.clear()
         pool.shutdownNow()
         runCatching { pool.awaitTermination(2, TimeUnit.SECONDS) }
+        liveSockets.forEach { runCatching { it.close() } }
+        liveSockets.clear()
     }
 
     /**
@@ -255,15 +266,18 @@ class SocksDnsBootstrapRelay(
         while (running.get()) {
             try {
                 val client = server.accept()
+                liveSockets.add(client)
                 try {
                     pool.execute {
                         try {
                             handleTcpClient(client)
                         } finally {
                             runCatching { client.close() }
+                            liveSockets.remove(client)
                         }
                     }
                 } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    liveSockets.remove(client)
                     runCatching { client.close() }
                 }
             } catch (error: Exception) {
@@ -470,15 +484,19 @@ class SocksDnsBootstrapRelay(
         val targets = listOf(endpoint.connectHost, endpoint.sniHost).distinct()
         for (connectHost in targets) {
             if (!running.get()) return null
+            var rawSocket: Socket? = null
             try {
-                Socks5Client(
+                val tcpSocket = Socks5Client(
                     proxyHost = socksHost,
                     proxyPort = socksPort,
                     username = socksUser,
                     password = socksPass,
                     connectTimeoutMs = 15_000,
                     handshakeTimeoutMs = minOf(120_000L, remainingMs).toInt().coerceAtLeast(1),
-                ).connect(connectHost, endpoint.port).use { tcp ->
+                ).connect(connectHost, endpoint.port)
+                rawSocket = tcpSocket
+                liveSockets.add(tcpSocket)
+                tcpSocket.use { tcp ->
                     if (!running.get()) return null
                     tcp.soTimeout = minOf(25_000L, remainingMs).toInt().coerceAtLeast(1)
                     val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
@@ -521,6 +539,8 @@ class SocksDnsBootstrapRelay(
                 if (running.get()) {
                     Timber.d(error, "SocksDnsBootstrapRelay DoH raw SSL failed")
                 }
+            } finally {
+                rawSocket?.let { liveSockets.remove(it) }
             }
         }
         return null
