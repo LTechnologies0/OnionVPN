@@ -259,6 +259,8 @@ class SocksDnsBootstrapRelay(
             } catch (error: Exception) {
                 if (running.get()) {
                     Timber.d(error, "SocksDnsBootstrapRelay TCP accept error")
+                    // Back off: persistent errors would otherwise spin-hot.
+                    runCatching { Thread.sleep(200L) }
                 }
             }
         }

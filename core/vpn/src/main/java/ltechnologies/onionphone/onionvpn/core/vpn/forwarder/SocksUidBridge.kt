@@ -122,10 +122,16 @@ class SocksUidBridge(
                         runCatching { client.close() }
                     }
                 } catch (_: SocketException) {
-                    break
+                    // Closed socket is terminal; transient accept errors
+                    // (EMFILE etc.) must not silently kill the listener.
+                    if (acceptServer.isClosed) break
+                    VpnForwarderDebug.socksLog { "SocksUidBridge accept error — backing off" }
+                    runCatching { Thread.sleep(200L) }
                 } catch (e: Exception) {
                     if (!acceptServer.isClosed) {
                         VpnForwarderDebug.socksLog(e) { "SocksUidBridge accept error" }
+                        // Back off: persistent errors would otherwise spin-hot.
+                        runCatching { Thread.sleep(200L) }
                     }
                 }
             }

@@ -84,9 +84,17 @@ class DnsCryptSocksBridge(
                         runCatching { client.close() }
                     }
                 } catch (_: SocketException) {
-                    break
+                    // Closed socket is terminal; transient accept errors
+                    // (EMFILE etc.) must not silently kill the listener.
+                    if (acceptServer.isClosed) break
+                    Timber.d("PAC SOCKS accept error — backing off")
+                    runCatching { Thread.sleep(200L) }
                 } catch (e: Exception) {
-                    if (!acceptServer.isClosed) Timber.d(e, "PAC SOCKS accept error")
+                    if (!acceptServer.isClosed) {
+                        Timber.d(e, "PAC SOCKS accept error")
+                        // Back off: persistent errors would otherwise spin-hot.
+                        runCatching { Thread.sleep(200L) }
+                    }
                 }
             }
         }, "onionvpn-pac-socks-accept").apply {

@@ -44,12 +44,20 @@ class SocksTcpRelay(
         ss.reuseAddress = true
         // Bind IPv4 loopback explicitly — getLoopbackAddress() may be ::1 while
         // DNSCrypt/validators dial TunnelEndpoints.LOOPBACK (127.0.0.1) → ECONNREFUSED.
-        ss.bind(
-            InetSocketAddress(
-                InetAddress.getByName(TunnelEndpoints.LOOPBACK),
-                listenPort,
-            ),
-        )
+        try {
+            ss.bind(
+                InetSocketAddress(
+                    InetAddress.getByName(TunnelEndpoints.LOOPBACK),
+                    listenPort,
+                ),
+            )
+        } catch (e: Exception) {
+            // Reset running + close the unbound socket so a later start() retry
+            // is not a permanent no-op (previously leaked both).
+            runCatching { ss.close() }
+            running.set(false)
+            throw e
+        }
         server = ss
         val accept = newAcceptExecutor()
         val sessions = newSessionExecutor()
@@ -64,8 +72,13 @@ class SocksTcpRelay(
             while (running.get()) {
                 val client = try {
                     ss.accept()
-                } catch (_: IOException) {
-                    break
+                } catch (e: IOException) {
+                    // Closed-by-stop() is terminal; transient errors (EMFILE,
+                    // ECONNABORTED) must not silently kill the listener.
+                    if (!running.get() || ss.isClosed) break
+                    Timber.w(e, "SocksTcpRelay[$label] accept failed — backing off")
+                    runCatching { Thread.sleep(ACCEPT_ERROR_BACKOFF_MS) }
+                    continue
                 }
                 if (acceptPeer?.invoke(client) == false) {
                     Timber.d("SocksTcpRelay[$label] reject untrusted peer")
@@ -169,6 +182,7 @@ class SocksTcpRelay(
 
     companion object {
         private const val CONNECT_TIMEOUT_MS = 15_000
+        private const val ACCEPT_ERROR_BACKOFF_MS = 200L
         private const val MAX_SESSION_THREADS = 16
         private const val MAX_PIPE_THREADS = 32
     }
