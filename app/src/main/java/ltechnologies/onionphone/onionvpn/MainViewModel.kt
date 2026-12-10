@@ -161,6 +161,15 @@ class MainViewModel @Inject constructor(
                             prefs.tunDataPlane != previous.tunDataPlane -> prefs.tunDataPlane
                             else -> current.tunDataPlane
                         },
+                        // Torrc audit #5: same stale-draft guard for the torrc
+                        // fragment (saved via its own editor path, not Settings
+                        // draft commits) so a later settings change cannot
+                        // silently clobber it with the old snapshot value.
+                        torrcUserFragment = when {
+                            prefs.torrcUserFragment != previous.torrcUserFragment ->
+                                prefs.torrcUserFragment
+                            else -> current.torrcUserFragment
+                        },
                         killSwitchEnabled = true,
                     )
                 }
@@ -192,25 +201,45 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    suspend fun readTorrc(): String = withContext(Dispatchers.IO) {
-        tor.torrcFile.takeIf { it.exists() }?.readText().orEmpty()
-    }
+    /**
+     * Torrc audit #5: the editor edits the persisted user FRAGMENT (merged
+     * last by TorConfigWriter), not the generated torrc file — direct file
+     * writes were overwritten by the next start's regeneration.
+     */
+    suspend fun readTorrc(): String =
+        preferencesStore.preferences.first().torrcUserFragment
 
     suspend fun readDnsCryptToml(): String = withContext(Dispatchers.IO) {
         dnsCrypt.configFile.takeIf { it.exists() }?.readText().orEmpty()
     }
 
-    fun saveTorrc(content: String) {
+    /**
+     * Validates + persists the torrc fragment; returns false (no persist)
+     * when the fragment is invalid so the editor can keep the draft open
+     * with an error (torrc audit #5). On success, a Connected/Blocking
+     * tunnel restarts so the regenerated torrc picks the fragment up.
+     */
+    fun saveTorrc(content: String): Boolean {
+        val canonical = runCatching {
+            ltechnologies.onionphone.onionvpn.core.tor.config.TorConfigWriter
+                .validateUserFragment(content)
+        }.getOrElse { e ->
+            Timber.w(e, "torrc fragment rejected")
+            return false
+        }
         viewModelScope.launch {
             actionMutex.withLock {
-                withContext(Dispatchers.IO) { writeConfigFile(tor.torrcFile, content) }
+                preferencesStore.update { it.copy(torrcUserFragment = canonical) }
                 if (snapshot.value.phase == TunnelPhase.Connected ||
                     snapshot.value.phase == TunnelPhase.Blocking
                 ) {
-                    enqueueRestartLocked(preferences.value)
+                    // Fresh read: the stateIn StateFlow may lag the store
+                    // edit; the restart must capture the new fragment.
+                    enqueueRestartLocked(preferencesStore.preferences.first())
                 }
             }
         }
+        return true
     }
 
     fun saveDnsCryptToml(content: String) {

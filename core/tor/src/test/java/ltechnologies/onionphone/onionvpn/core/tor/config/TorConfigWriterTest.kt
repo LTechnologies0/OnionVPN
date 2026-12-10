@@ -250,6 +250,62 @@ class TorConfigWriterTest {
         }
     }
 
+    /** Torrc audit #5: user fragment validated, emitted last, denies invariants. */
+    @Test
+    fun userFragment_validAppendedLast_deniedKeysRejected() {
+        assertEquals("", TorConfigWriter.validateUserFragment("  \n "))
+        val ok = TorConfigWriter.validateUserFragment("# mine\nNewCircuitPeriod 45\nExitNodes {us}\n")
+        assertTrue(ok.contains("NewCircuitPeriod 45"))
+        assertTrue(ok.contains("ExitNodes {us}"))
+
+        // Full writer: fragment present and after generated node lines.
+        val torrc = TorConfigWriter.write(
+            dataDirectory = "/tmp/tor",
+            preferences = TunnelPreferences(
+                torEntryNodes = "{de}",
+                torrcUserFragment = "NewCircuitPeriod 45",
+            ),
+        )
+        val fragAt = torrc.indexOf("NewCircuitPeriod 45")
+        val entryAt = torrc.indexOf("EntryNodes {de}")
+        assertTrue(fragAt > entryAt && entryAt >= 0)
+
+        val bs = 92.toChar()
+        val bad = listOf(
+            "SOCKSPort 127.0.0.1:9999",
+            "socksport 127.0.0.1:9999",
+            "Socks_Port 127.0.0.1:9999",
+            "ControlSocket /tmp/x",
+            "CONTROLPORT 9051",
+            "CookieAuthentication 0",
+            "DataDirectory /tmp/evil",
+            "Log notice file /tmp/x.log",
+            "ClientTransportPlugin obfs4 exec /bin/true",
+            "Bridge obfs4 192.0.2.1:443 FPR",
+            "UseBridges 0",
+            "__OwningControllerProcess 1234",
+            "DisableNetwork 1",
+            "GeoIPFile /tmp/geoip",
+            "ORPort 9001",
+            "%include /tmp/evil.torrc",
+            "NewCircuitPeriod 45$bs",
+            "123abc value", // key may not start with a digit
+            "=value", // no key at all
+        )
+        for (line in bad) {
+            assertThrows("should reject fragment: $line", Exception::class.java) {
+                TorConfigWriter.validateUserFragment(line)
+            }
+        }
+        // And through the full writer (corrupted persisted prefs defense).
+        assertThrows(Exception::class.java) {
+            TorConfigWriter.write(
+                dataDirectory = "/tmp/tor",
+                preferences = TunnelPreferences(torrcUserFragment = "SOCKSPort 127.0.0.1:9999"),
+            )
+        }
+    }
+
     /** Control audit #3: PID ownership emitted only when a PID is supplied. */
     @Test
     fun owningControllerProcess_emittedOnlyWithPid() {

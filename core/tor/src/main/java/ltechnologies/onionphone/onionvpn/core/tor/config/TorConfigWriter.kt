@@ -301,7 +301,17 @@ object TorConfigWriter {
             appendLine("ExcludeNodes $it")
             appendLine("StrictNodes 1")
         }
+
+        // Torrc audit #5: user fragment LAST (scalar last-wins lets the
+        // user adjust non-invariant options), validated against the
+        // invariant denylist — listener/control/ownership/logging/PT and
+        // bridge keys stay app-managed no matter what prefs contain.
+        val fragment = validateUserFragment(preferences.torrcUserFragment)
+        if (fragment.isNotEmpty()) {
+            appendLine("# --- user torrc fragment (validated) ---")
+            append(fragment)
         }
+    }
         Timber.i(
             "torrc written socks=:%d dns=:%d bridges=%s dirt=%d bytes=%d",
             socksPort,
@@ -413,5 +423,85 @@ object TorConfigWriter {
         // Echo at most a truncated preview — prefs are local, but keep the
         // exception (and any log of it) bounded.
         throw IOException("invalid torrc $label node token '${token.take(32)}'")
+    }
+
+    // --- Torrc audit #5: user fragment -------------------------------------
+
+    /**
+     * Keys a user fragment may never set (lowercase): app invariants —
+     * listeners, control plane, ownership tie, logging destination,
+     * data/cookie/GeoIP paths, PT exec registration, bridges (managed via
+     * prefs + validation), daemon/user sandbox knobs inapplicable on
+     * Android. Everything else is deliberate user customization.
+     */
+    private val USER_FRAGMENT_DENYLIST = setOf(
+        "datadirectory", "socksport", "dnsport", "transport", "httptunnelport",
+        "controlport", "controlsocket", "controlsocketsgroupwritable",
+        "cookieauthentication", "cookieauthfile", "cookieauthfilegroupreadable",
+        "__owningcontrollerprocess", "owningcontrollerprocess",
+        "clienttransportplugin", "servertransportplugin",
+        "bridge", "usebridges", "log",
+        "orport", "dirport", "extorport", "pidfile", "runasdaemon",
+        "geoipfile", "geoipv6file", "sandbox", "user", "group",
+        "disablenetwork", "clientonly", "safelogging",
+        "datadirectorygroupreadable", "testingtornetwork", "hashedcontrolpassword",
+    )
+
+    // Tor option names are case-insensitive; compare underscore-stripped so
+    // spelling variants (Socks_Port, _DataDirectory) cannot slip past.
+    private val USER_FRAGMENT_DENYLIST_NORMALIZED: Set<String> =
+        USER_FRAGMENT_DENYLIST.map { it.replace("_", "") }.toSet()
+
+    private val FRAGMENT_KEY_RE = Regex("""^([A-Za-z_][A-Za-z0-9_]*)(\s+.*)?$""")
+
+    private const val MAX_FRAGMENT_CHARS = 16_384
+    private const val MAX_FRAGMENT_LINES = 128
+    private const val MAX_FRAGMENT_LINE_CHARS = 512
+
+    /**
+     * Validates + canonicalizes the user torrc fragment (torrc audit #5).
+     * Returns "" for blank input; throws [IOException] on denied keys,
+     * `%include`/continuation hazards, control chars, or size overflow.
+     * Runs both at editor-save time (MainViewModel) and at write() time
+     * (defense against corrupted persisted prefs).
+     */
+    // Public (not internal): the app-module editor validates at save time.
+    fun validateUserFragment(raw: String): String {
+        if (raw.isBlank()) return ""
+        if (raw.length > MAX_FRAGMENT_CHARS) {
+            throw IOException("torrc fragment too large (${raw.length} chars)")
+        }
+        if (raw.any { (it.code < 0x20 && it != '\n' && it != '\r' && it != '\t') || it.code == 0x7F }) {
+            throw IOException("torrc fragment contains control characters")
+        }
+        val lines = raw.lineSequence().map { it.trimEnd() }.toList()
+        if (lines.size > MAX_FRAGMENT_LINES) {
+            throw IOException("torrc fragment has too many lines (${lines.size})")
+        }
+        val out = StringBuilder()
+        for (line in lines) {
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                if (trimmed.isNotEmpty()) out.appendLine(trimmed)
+                continue
+            }
+            if (trimmed.length > MAX_FRAGMENT_LINE_CHARS) {
+                throw IOException("torrc fragment line too long (${trimmed.length} chars)")
+            }
+            if (trimmed.startsWith("%") || trimmed.startsWith("+")) {
+                throw IOException("torrc fragment may not use %include/CmdData lines")
+            }
+            if (trimmed.endsWith("\\")) {
+                throw IOException("torrc fragment line ends with continuation backslash")
+            }
+            val match = FRAGMENT_KEY_RE.matchEntire(trimmed)
+                ?: throw IOException("malformed torrc fragment line: '${trimmed.take(32)}'")
+            val key = match.groupValues[1]
+            if (key.lowercase().replace("_", "") in USER_FRAGMENT_DENYLIST_NORMALIZED) {
+                throw IOException("torrc fragment may not set '$key' (app-managed)")
+            }
+            out.appendLine(trimmed)
+        }
+        return out.toString()
     }
 }

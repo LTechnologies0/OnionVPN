@@ -82,7 +82,7 @@ fun SettingsScreen(
     onLoadTorrc: suspend () -> String,
     onLoadDnsCryptToml: suspend () -> String,
     onSavePreferences: (TunnelPreferences, restartIfConnected: Boolean) -> Unit,
-    onSaveTorrc: (String) -> Unit,
+    onSaveTorrc: (String) -> Boolean,
     onSaveDnsCryptToml: (String) -> Unit,
     /** Engine currently driving the tunnel, or null when idle. */
     activeEngine: TorEngine? = null,
@@ -142,18 +142,29 @@ fun SettingsScreen(
     var bridgeRequestStatus by remember { mutableStateOf<String?>(null) }
     var pickBridgeTransport by remember { mutableStateOf(false) }
     var torrcDraft by remember { mutableStateOf("") }
+    var torrcSaveError by remember { mutableStateOf<String?>(null) }
     var tomlDraft by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val bridgeCtx = LocalContext.current
 
     if (editingTorrc) {
+        // Torrc audit #5: edits a validated fragment appended last by the
+        // writer (listener/control keys are app-managed and rejected).
         ConfigEditor(
-            title = "Edit torrc",
+            title = "Edit torrc fragment (extra options, appended last)",
             text = torrcDraft,
-            onTextChange = { torrcDraft = it },
+            onTextChange = {
+                torrcDraft = it
+                torrcSaveError = null
+            },
+            errorText = torrcSaveError,
             onSave = {
-                onSaveTorrc(torrcDraft)
-                editingTorrc = false
+                if (onSaveTorrc(torrcDraft)) {
+                    editingTorrc = false
+                } else {
+                    torrcSaveError =
+                        "Invalid fragment — listener/control/logging keys are app-managed; check syntax."
+                }
             },
             onCancel = { editingTorrc = false },
         )
@@ -1673,6 +1684,7 @@ private fun ConfigEditor(
     onTextChange: (String) -> Unit,
     onSave: () -> Unit,
     onCancel: () -> Unit,
+    errorText: String? = null,
 ) {
     Column(
         modifier = Modifier
@@ -1690,6 +1702,13 @@ private fun ConfigEditor(
             textStyle = MaterialTheme.typography.bodySmall,
             shape = MaterialTheme.shapes.large,
         )
+        if (errorText != null) {
+            Text(
+                text = errorText,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
                 onClick = onCancel,

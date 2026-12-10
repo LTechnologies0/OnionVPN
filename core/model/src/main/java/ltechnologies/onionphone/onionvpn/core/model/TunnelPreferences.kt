@@ -30,6 +30,14 @@ data class TunnelPreferences(
     val torEntryNodes: String = "",
     val torExitNodes: String = "",
     val torExcludeNodes: String = "",
+    /**
+     * User torrc fragment appended LAST by TorConfigWriter (torrc audit #5).
+     * The old "Edit torrc" editor wrote the whole file directly, which the
+     * next start unconditionally regenerated — edits silently vanished.
+     * Listener/control/logging/PT-exec keys are denied at the writer sink;
+     * everything else is the user's deliberate customization.
+     */
+    val torrcUserFragment: String = "",
     val torNewCircuitPeriodSec: Int = 30,
     /** Default 600s (10 min) — Tor man MaxCircuitDirtiness default. */
     val torMaxCircuitDirtinessSec: Int = 600,

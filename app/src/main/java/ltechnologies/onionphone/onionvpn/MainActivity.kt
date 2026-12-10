@@ -308,7 +308,7 @@ private fun OnionVpnApp(
     ) -> Unit,
     onLoadTorrc: suspend () -> String,
     onLoadDnsCryptToml: suspend () -> String,
-    onSaveTorrc: (String) -> Unit,
+    onSaveTorrc: (String) -> Boolean,
     onSaveDnsCryptToml: (String) -> Unit,
     torSocksPort: () -> Int?,
 ) {

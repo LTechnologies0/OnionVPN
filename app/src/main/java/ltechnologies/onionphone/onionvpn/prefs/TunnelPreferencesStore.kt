@@ -39,6 +39,7 @@ class TunnelPreferencesStore @Inject constructor(
         val torEntry = stringPreferencesKey("tor_entry")
         val torExit = stringPreferencesKey("tor_exit")
         val torExclude = stringPreferencesKey("tor_exclude")
+        val torrcFragment = stringPreferencesKey("torrc_user_fragment")
         val newCircuit = intPreferencesKey("tor_new_circuit")
         val maxDirtiness = intPreferencesKey("tor_max_dirtiness")
         val requireNoLog = booleanPreferencesKey("dns_nolog")
@@ -98,6 +99,7 @@ class TunnelPreferencesStore @Inject constructor(
             prefs[Keys.torEntry] = toWrite.torEntryNodes
             prefs[Keys.torExit] = toWrite.torExitNodes
             prefs[Keys.torExclude] = toWrite.torExcludeNodes
+            prefs[Keys.torrcFragment] = toWrite.torrcUserFragment
             prefs[Keys.newCircuit] = toWrite.torNewCircuitPeriodSec
             prefs[Keys.maxDirtiness] = toWrite.torMaxCircuitDirtinessSec
             prefs[Keys.requireNoLog] = toWrite.dnsCryptRequireNoLog
@@ -155,6 +157,7 @@ class TunnelPreferencesStore @Inject constructor(
         torExcludeNodes = TorCountryCatalog.ensureTorGeoIpEuInEuropeanExcludes(
             this[Keys.torExclude].orEmpty(),
         ),
+        torrcUserFragment = this[Keys.torrcFragment].orEmpty(),
         torNewCircuitPeriodSec = this[Keys.newCircuit] ?: 30,
         torMaxCircuitDirtinessSec = this[Keys.maxDirtiness] ?: 600,
         dnsCryptRequireNoLog = this[Keys.requireNoLog] ?: true,
