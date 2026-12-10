@@ -193,15 +193,15 @@ class Socks5Client(
         input.readUnsignedByte() // reserved
         val atyp = input.readUnsignedByte()
         when (atyp) {
-            0x01 -> input.skipBytes(4)
+            0x01 -> skipFully(input, 4)
             0x03 -> {
                 val n = input.readUnsignedByte()
-                input.skipBytes(n)
+                skipFully(input, n)
             }
-            0x04 -> input.skipBytes(16)
+            0x04 -> skipFully(input, 16)
             else -> throw IOException("SOCKS5 bad atyp=$atyp")
         }
-        input.skipBytes(2) // bind port
+        skipFully(input, 2) // bind port
         if (respVer != 0x05 || respStatus != 0x00) {
             val signal = TorStabilityCodes.SocksReply.signalFor(respStatus)
             throw IOException(
@@ -228,12 +228,12 @@ class Socks5Client(
             }
             0x03 -> {
                 val n = input.readUnsignedByte()
-                input.skipBytes(n)
+                skipFully(input, n)
                 throw IOException("SOCKS5 RESOLVE returned hostname (expected IP)")
             }
             else -> throw IOException("SOCKS5 RESOLVE bad atyp=$atyp")
         }
-        input.skipBytes(2) // bind port
+        skipFully(input, 2) // bind port
         if (respVer != 0x05 || respStatus != 0x00) {
             val signal = TorStabilityCodes.SocksReply.signalFor(respStatus)
             throw IOException(
@@ -241,6 +241,16 @@ class Socks5Client(
             )
         }
         return addr
+    }
+
+    /**
+     * Exact skip: DataInputStream.skipBytes() is permitted to skip fewer
+     * bytes than requested, which would desync BND.ADDR/BND.PORT parsing.
+     */
+    private fun skipFully(input: DataInputStream, n: Int) {
+        if (n <= 0) return
+        val scratch = ByteArray(n)
+        input.readFully(scratch)
     }
 
     private fun wrapHandshake(e: Exception): IOException {
