@@ -136,7 +136,8 @@ class BootCompletedReceiver : BroadcastReceiver() {
     companion object {
         private val HANDLED_ACTIONS = setOf(
             Intent.ACTION_BOOT_COMPLETED,
-            Intent.ACTION_LOCKED_BOOT_COMPLETED,
+            // No ACTION_LOCKED_BOOT_COMPLETED: preferences are CE-DataStore-backed
+            // and unreadable before unlock (manifest is not directBootAware).
             Intent.ACTION_USER_UNLOCKED,
             "android.intent.action.QUICKBOOT_POWERON",
             "com.htc.intent.action.QUICKBOOT_POWERON",

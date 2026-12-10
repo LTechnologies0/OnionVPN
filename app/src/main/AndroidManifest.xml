@@ -77,14 +77,16 @@
             android:name=".firewall.FirewallPromptActionReceiver"
             android:exported="false" />
 
+        <!-- No directBootAware / LOCKED_BOOT_COMPLETED: all state lives in
+             credential-encrypted DataStore, unreachable before first unlock —
+             the locked-boot path could never autostart. BOOT_COMPLETED +
+             USER_UNLOCKED (post-unlock) are the working paths. -->
         <receiver
             android:name=".boot.BootCompletedReceiver"
-            android:directBootAware="true"
             android:enabled="true"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
-                <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
                 <action android:name="android.intent.action.USER_UNLOCKED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
                 <action android:name="com.htc.intent.action.QUICKBOOT_POWERON" />
