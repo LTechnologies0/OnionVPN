@@ -8,6 +8,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
+import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
@@ -76,8 +77,17 @@ internal class TorControlTransport(
                 ),
             )
             socket = sock
-            reader = BufferedReader(InputStreamReader(sock.inputStream, StandardCharsets.US_ASCII))
-            writer = BufferedWriter(OutputStreamWriter(sock.outputStream, StandardCharsets.US_ASCII))
+            // Audit #6: strict US-ASCII both ways (CodingErrorAction.REPORT).
+            // The default REPLACE action silently turned bytes >127 into
+            // '?'/U+FFFD, mangling commands/replies instead of failing.
+            val decoder = StandardCharsets.US_ASCII.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            val encoder = StandardCharsets.US_ASCII.newEncoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            reader = BufferedReader(InputStreamReader(sock.inputStream, decoder))
+            writer = BufferedWriter(OutputStreamWriter(sock.outputStream, encoder))
             running.set(true)
             startReader()
         } catch (e: Exception) {
@@ -99,6 +109,13 @@ internal class TorControlTransport(
      * @throws IOException on timeout, disconnect, or `5xx` reply
      */
     fun command(cmd: String): List<String> {
+        // Audit #6 choke point: every command is a single ASCII line. Any
+        // CR/LF/NUL/control/non-ASCII (e.g. an unvalidated caller string
+        // interpolated by an ops façade) is rejected BEFORE the reply
+        // buffer is installed or anything reaches the wire — a newline
+        // would otherwise inject a second command whose reply desyncs
+        // the framing of the next caller.
+        requireSafeCommandLine(cmd)
         synchronized(commandLock) {
             if (!running.get()) throw IOException("Tor control not connected")
             val w = writer ?: throw IOException("no writer")
@@ -300,6 +317,26 @@ internal class TorControlTransport(
 
         /** Bounded join for the old reader on teardown (audit #4). */
         private const val READER_JOIN_TIMEOUT_MS = 2_000L
+
+        /**
+         * Single-line ASCII gate for every outbound command (audit #6).
+         * Returns [cmd] unchanged when safe; throws [IOException] (without
+         * echoing the command, which may carry credentials) otherwise.
+         * Printable ASCII plus space is the whole legitimate alphabet of
+         * the commands this client sends — quoted values are pre-validated
+         * by `TorControlWire.quotedString`.
+         */
+        internal fun requireSafeCommandLine(cmd: String): String {
+            if (cmd.isBlank()) {
+                throw IOException("empty control command")
+            }
+            for (ch in cmd) {
+                if (ch.code < 0x20 || ch.code > 0x7E) {
+                    throw IOException("control command contains CR/LF/control/non-ASCII character")
+                }
+            }
+            return cmd
+        }
     }
 }
 

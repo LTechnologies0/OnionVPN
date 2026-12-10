@@ -13,8 +13,22 @@ internal object TorControlWire {
     private val ID_RE = Regex("^[A-Za-z0-9]{1,16}$")
     private val FINGERPRINT_RE = Regex("^[A-Fa-f0-9]{40}$")
 
+    // Control audit #6: allowlists for caller-supplied tokens joined into
+    // the wire. Each pattern excludes whitespace, quotes, controls, and
+    // non-ASCII, so a value can never terminate its command line or inject
+    // a second keyword/command. Length caps keep keys/signals sane.
+    private val SIGNAL_RE = Regex("^[A-Z][A-Z0-9_]{0,31}$")
+    private val GETINFO_KEY_RE = Regex("^[A-Za-z0-9][A-Za-z0-9/_:.\\-$~%]{0,254}$")
+    private val GETCONF_KEY_RE = Regex("^[A-Za-z_][A-Za-z0-9_]{0,127}$")
+
     /**
      * Escapes a value for SETCONF `key="…"` (QuotedString: backslash and quote).
+     *
+     * Control audit #6: CR/LF, other C0/DEL controls, and non-ASCII are
+     * REJECTED rather than emitted. Tor parses line-first, so a raw newline
+     * inside quotes would still terminate the command and inject the next
+     * line as a second command; the US-ASCII wire would silently mangle
+     * bytes >127. Fail closed instead.
      */
     fun quotedString(value: String): String {
         val escaped = buildString(value.length + 8) {
@@ -22,11 +36,47 @@ internal object TorControlWire {
                 when (ch) {
                     '\\' -> append("\\\\")
                     '"' -> append("\\\"")
-                    else -> append(ch)
+                    else -> {
+                        if (ch.code < 0x20 || ch.code > 0x7E) {
+                            throw IOException("invalid SETCONF value (control/non-ASCII character)")
+                        }
+                        append(ch)
+                    }
                 }
             }
         }
         return "\"$escaped\""
+    }
+
+    /** SIGNAL names are uppercase keywords (control-spec §3.7, catalog wires). */
+    fun requireSignalName(name: String): String {
+        val v = name.trim()
+        if (!SIGNAL_RE.matches(v)) {
+            throw IOException("invalid SIGNAL name")
+        }
+        return v
+    }
+
+    /**
+     * GETINFO keys: `version`, `status/bootstrap-phase`,
+     * `ip-to-country/<ip>`, `ns/id/<fingerprint>`, … — slash-separated
+     * ASCII tokens with no whitespace/quotes (audit #6).
+     */
+    fun requireGetInfoKey(key: String): String {
+        val v = key.trim()
+        if (!GETINFO_KEY_RE.matches(v)) {
+            throw IOException("invalid GETINFO key")
+        }
+        return v
+    }
+
+    /** GETCONF keys are torrc option names: identifier-shaped ASCII (audit #6). */
+    fun requireGetConfKey(key: String): String {
+        val v = key.trim()
+        if (!GETCONF_KEY_RE.matches(v)) {
+            throw IOException("invalid GETCONF key")
+        }
+        return v
     }
 
     fun requireCircuitOrStreamId(id: String, label: String = "id"): String {

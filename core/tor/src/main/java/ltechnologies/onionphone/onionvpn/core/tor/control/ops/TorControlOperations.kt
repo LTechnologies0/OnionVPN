@@ -32,10 +32,13 @@ internal class TorControlOperations(
     private var lastNewNymMs: Long = 0L
 
     fun signal(name: String): Result<Unit> = runCatching {
-        Timber.v("control SIGNAL %s", name)
-        transport.command("SIGNAL $name")
+        // Audit #6: validated before interpolation/logging — an unvalidated
+        // name could contain CRLF + a second command.
+        val valid = TorControlWire.requireSignalName(name)
+        Timber.v("control SIGNAL %s", valid)
+        transport.command("SIGNAL $valid")
         Unit
-    }.onFailure { Timber.w(it, "SIGNAL %s failed", name) }
+    }.onFailure { Timber.w(it, "SIGNAL failed") }
 
     fun signal(signal: TorControlCatalog.Signal): Result<Unit> = signal(signal.wire)
 
@@ -239,7 +242,10 @@ internal class TorControlOperations(
     }.onFailure { Timber.w(it, "closeBuiltCircuits failed") }
 
     fun getConf(vararg keys: String): Map<String, String> {
-        val lines = transport.command("GETCONF ${keys.joinToString(" ")}")
+        // Audit #6: validate every key before joining into the wire.
+        if (keys.isEmpty()) throw IOException("GETCONF requires at least one key")
+        val validKeys = keys.map { TorControlWire.requireGetConfKey(it) }
+        val lines = transport.command("GETCONF ${validKeys.joinToString(" ")}")
         val out = linkedMapOf<String, String>()
         lines.forEach { line ->
             if (!line.startsWith("250")) return@forEach
@@ -251,22 +257,29 @@ internal class TorControlOperations(
     }
 
     fun getInfo(key: String): String {
-        val lines = transport.command("GETINFO $key")
-        return TorControlReplyParser.multilineValue(lines, key)
+        // Audit #6: validate before interpolation (rejects CRLF/space/quote
+        // injection such as "x\r\nSIGNAL SHUTDOWN").
+        val valid = TorControlWire.requireGetInfoKey(key)
+        val lines = transport.command("GETINFO $valid")
+        return TorControlReplyParser.multilineValue(lines, valid)
     }
 
     /** Single round-trip for multiple single-line GETINFO keys. */
     fun getInfoMany(vararg keys: String): Map<String, String> {
         if (keys.isEmpty()) return emptyMap()
-        val lines = transport.command("GETINFO ${keys.joinToString(" ")}")
-        val out = LinkedHashMap<String, String>(keys.size)
-        for (key in keys) {
+        // Audit #6: validate every key; map keyed by the validated form.
+        val validKeys = keys.map { TorControlWire.requireGetInfoKey(it) }
+        val lines = transport.command("GETINFO ${validKeys.joinToString(" ")}")
+        val out = LinkedHashMap<String, String>(validKeys.size)
+        for (key in validKeys) {
             out[key] = TorControlReplyParser.multilineValue(lines, key)
         }
         return out
     }
 
     fun rawCommand(cmd: String): Result<List<String>> = runCatching {
+        // Audit #6: transport.command() rejects any CR/LF/control/non-ASCII,
+        // so a raw command can never smuggle a second wire command.
         Timber.v("control raw: %s", cmd.take(80))
         transport.command(cmd)
     }.onFailure { Timber.w(it, "rawCommand failed") }
