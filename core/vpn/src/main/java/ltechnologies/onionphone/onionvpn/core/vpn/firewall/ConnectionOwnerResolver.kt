@@ -283,6 +283,6 @@ class ConnectionOwnerResolver(context: Context) {
         private const val SYN_UID_PARK_NS = 2_000_000L // 2ms × 8 ≈ 16ms SYN race window
 
         fun isValidUid(uid: Int): Boolean =
-            uid != Process.INVALID_UID && uid >= 0
+            uid != Process.INVALID_UID && uid > 0
     }
 }
