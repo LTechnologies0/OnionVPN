@@ -250,8 +250,14 @@ object MoatCircumventionClient {
         val port = socksPort?.takeIf { it > 0 }
             ?: error("Tor SOCKS not ready — start the tunnel before requesting Moat bridges")
         return OkHttpClient.Builder()
-            .connectTimeout(30, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
+            // Tor SocksTimeout anchor (120s): SOCKS CONNECT may build a cold
+            // circuit for the full budget — sub-anchor connect/read timeouts
+            // (30s/60s) false-failed slow-but-healthy circuits. callTimeout
+            // caps the whole exchange (parity with ExitIpValidator).
+            .connectTimeout(120, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .writeTimeout(45, TimeUnit.SECONDS)
+            .callTimeout(120, TimeUnit.SECONDS)
             .applyTorClientHardening()
             .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress(TunnelEndpoints.LOOPBACK, port)))
             .dns(TorSocksDns)

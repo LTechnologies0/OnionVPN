@@ -368,9 +368,15 @@ class DomainReputationRepository @Inject constructor(
             ?: OkHttpClient.Builder()
                 .proxy(proxy)
                 .dns(TorSocksDns)
-                .connectTimeout(30, TimeUnit.SECONDS)
-                .readTimeout(45, TimeUnit.SECONDS)
-                .writeTimeout(30, TimeUnit.SECONDS)
+                // Tor SocksTimeout anchor (120s): cold-circuit SOCKS CONNECT
+                // can consume the full budget — 30s/45s timeouts false-failed
+                // healthy slow circuits. callTimeout bounds the whole
+                // download; a timeout abort keeps the cached list and the
+                // next refresh retries (parity with ExitIpValidator).
+                .connectTimeout(120, TimeUnit.SECONDS)
+                .readTimeout(120, TimeUnit.SECONDS)
+                .writeTimeout(45, TimeUnit.SECONDS)
+                .callTimeout(120, TimeUnit.SECONDS)
                 .applyTorClientHardening()
                 .build()
                 .also { cachedHttpClient.set(probePort to it) }
