@@ -59,6 +59,10 @@ class SocksAuthInjectingRelay(
     private var acceptExecutor: ThreadPoolExecutor? = null
     private var sessionExecutor: ThreadPoolExecutor? = null
     private var pipeExecutor: ThreadPoolExecutor? = null
+    /** Live session sockets — closed by [stop] so blocked reads unblock (interrupt alone cannot). */
+    private val liveSockets = java.util.Collections.newSetFromMap(
+        java.util.concurrent.ConcurrentHashMap<Socket, Boolean>(),
+    )
 
     fun updateUpstream(port: Int) {
         upstreamPort.set(port.coerceAtLeast(0))
@@ -123,6 +127,10 @@ class SocksAuthInjectingRelay(
         if (!running.compareAndSet(true, false)) return
         runCatching { server?.close() }
         server = null
+        // Close live session sockets first: shutdownNow() interrupts do not
+        // unblock socket reads, so pipe threads would otherwise linger.
+        liveSockets.forEach { runCatching { it.close() } }
+        liveSockets.clear()
         acceptExecutor?.shutdownNow()
         sessionExecutor?.shutdownNow()
         pipeExecutor?.shutdownNow()
@@ -133,6 +141,7 @@ class SocksAuthInjectingRelay(
     }
 
     private fun handle(client: Socket, pipe: ThreadPoolExecutor) {
+        liveSockets.add(client)
         try {
             client.tcpNoDelay = true
             client.soTimeout = handshakeTimeoutMs
@@ -195,6 +204,7 @@ class SocksAuthInjectingRelay(
         } catch (error: Exception) {
             Timber.d("SocksAuthInjectingRelay[%s] session end: %s", label, error.javaClass.simpleName)
         } finally {
+            liveSockets.remove(client)
             runCatching { client.close() }
         }
     }
@@ -288,6 +298,7 @@ class SocksAuthInjectingRelay(
                 throw upstreamError
             }
             upstream = up
+            liveSockets.add(up)
 
             client.soTimeout = 0
             up.soTimeout = 0
@@ -300,6 +311,7 @@ class SocksAuthInjectingRelay(
             c2u.get()
             u2c.get()
         } finally {
+            upstream?.let { liveSockets.remove(it) }
             runCatching { upstream?.close() }
         }
     }
@@ -327,15 +339,25 @@ class SocksAuthInjectingRelay(
 
     private fun copy(from: Socket, to: Socket) {
         val buf = ByteArray(16 * 1024)
-        val input = from.getInputStream()
-        val output = to.getOutputStream()
-        while (true) {
-            val n = input.read(buf)
-            if (n < 0) break
-            output.write(buf, 0, n)
-            output.flush()
+        try {
+            val input = from.getInputStream()
+            val output = to.getOutputStream()
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                output.write(buf, 0, n)
+                output.flush()
+            }
+        } catch (_: Exception) {
+            // Read/write failure — treat like EOF for half-close purposes.
+        } finally {
+            runCatching { to.shutdownOutput() }
+            // The peer may ignore FIN and keep the reverse direction open
+            // forever, pinning its pipe thread + this session. Bound the
+            // remaining direction with an idle drain timeout: in-flight
+            // data resets the timer per read; only a stuck peer times out.
+            runCatching { to.soTimeout = HALF_CLOSE_DRAIN_MS }
         }
-        runCatching { to.shutdownOutput() }
     }
 
     private fun newAcceptExecutor(): ThreadPoolExecutor =
@@ -374,6 +396,7 @@ class SocksAuthInjectingRelay(
     companion object {
         private const val CONNECT_TIMEOUT_MS = 15_000
         private const val ACCEPT_ERROR_BACKOFF_MS = 200L
+        private const val HALF_CLOSE_DRAIN_MS = 30_000
         private const val HANDSHAKE_TIMEOUT_MS = 120_000
         private const val MAX_SESSION_THREADS = 16
         private const val MAX_PIPE_THREADS = 32
