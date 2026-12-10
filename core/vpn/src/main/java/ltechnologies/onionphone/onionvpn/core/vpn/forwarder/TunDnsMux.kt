@@ -69,6 +69,16 @@ class TunDnsMux(
      * [hevFd], so [SocksUidBridge] can SOCKS5A-rewrite to the real `.onion` hostname.
      */
     private val automapHevFd: ParcelFileDescriptor? = null,
+    /**
+     * True on planes where clearnet TCP enters Tor WITHOUT a downstream
+     * [SocksUidBridge] UID+rules re-check (onionmasq smoltcp). There an
+     * unattributed SYN must be dropped here: the engine's fail-open to the
+     * Tor default would otherwise bypass DENY/Via-OVPN rules and stick for
+     * the flow's life. Parity with the hev bridge, which refuses CONNECTs
+     * without a resolved UID; app SYN retransmits recover once the kernel
+     * registers the socket. False on hev (bridge gates downstream).
+     */
+    private val requireValidUidForTorSyn: Boolean = false,
     private val onFatal: ((Throwable) -> Unit)? = null,
 ) {
     private val ownerResolver = ConnectionOwnerResolver(context)
@@ -107,7 +117,7 @@ class TunDnsMux(
     private val torDnsAddress: InetAddress = InetAddress.getByName(torDnsHost)
     private val packetPool = ArrayBlockingQueue<ByteArray>(DNS_QUEUE_CAP)
     private val dnsRejectSample = AtomicLong(0)
-    private val ovpnUnknownUidSample = AtomicLong(0)
+    private val synUnknownUidSample = AtomicLong(0)
 
     private val dnsExecutor = ThreadPoolExecutor(
         DNS_CORE_THREADS,
@@ -227,7 +237,7 @@ class TunDnsMux(
                                             // bridge gate — SYNs require a valid owner UID
                                             // (defense-in-depth vs engine fail-open paths).
                                             // Mid-flow/UDP were gated at SYN/engine.
-                                            if (!ovpnSynUidValid(buf, n)) {
+                                            if (!synAttributionValid(buf, n, true, "ovpn")) {
                                                 // drop — unattributed OVPN entry refused
                                             } else {
                                                 val sink = FirewallBridge.ovpnPacketSink
@@ -246,8 +256,18 @@ class TunDnsMux(
                                         }
                                     }
                                     FirewallVerdict.ALLOW_TOR -> {
-                                        stampTcpUid(buf, n)
-                                        writeTorTcp(localHevOut, localAutomapOut, buf, n)
+                                        // Planes without a downstream bridge gate
+                                        // (onionmasq) must not admit unattributed SYNs:
+                                        // the engine fail-open would bypass DENY rules
+                                        // stickily for the flow. hev planes skip this —
+                                        // SocksUidBridge refuses UID-less CONNECTs and
+                                        // re-checks rules with the resolved UID.
+                                        if (!synAttributionValid(buf, n, requireValidUidForTorSyn, "tor")) {
+                                            // drop — unattributed Tor SYN, no downstream gate
+                                        } else {
+                                            stampTcpUid(buf, n)
+                                            writeTorTcp(localHevOut, localAutomapOut, buf, n)
+                                        }
                                     }
                                 }
                             }
@@ -458,27 +478,40 @@ class TunDnsMux(
     }
 
     /**
-     * Via-OVPN admission for TCP SYNs: owner UID must resolve valid.
-     * Non-SYN packets pass (flow admitted at SYN; UDP gated by engine).
-     * Deliberately does NOT stamp [TcpFlowUidIndex] — an OVPN SYN has no
-     * hev CONNECT to consume it, and a queued stamp would be FIFO-stolen
-     * by a later Tor CONNECT to the same destination.
+     * SYN attribution admission for planes with no downstream UID gate
+     * (Via-OVPN always; Tor on onionmasq via [requireValidUidForTorSyn]):
+     * owner UID must resolve valid. Non-SYN packets pass (flow admitted at
+     * SYN; UDP gated by engine). Single resolve attempt — never parks the
+     * reader thread; the app's SYN retransmit re-evaluates once the kernel
+     * registers the socket. Deliberately does NOT stamp [TcpFlowUidIndex] —
+     * a dropped SYN has no CONNECT to consume the stamp, and a queued stamp
+     * would be FIFO-stolen by a later CONNECT to the same destination.
      */
-    private fun ovpnSynUidValid(buf: ByteArray, n: Int): Boolean {
+    private fun synAttributionValid(
+        buf: ByteArray,
+        n: Int,
+        requireValidUid: Boolean,
+        label: String,
+    ): Boolean {
+        if (!requireValidUid) return true
         val info = IpPacketParser.parse(buf, n) ?: return false
         if (!info.isTcpSyn) return true
         val uid = ownerResolver.resolveUid(info)
-        if (ConnectionOwnerResolver.isValidUid(uid)) return true
-        val c = ovpnUnknownUidSample.incrementAndGet()
-        if (c == 1L || (c and 0x3F) == 0L) {
-            Timber.w(
-                "ALLOW_OVPN SYN unknown UID — drop (sample #%d dest_len=%d port=%d)",
-                c,
-                info.dstIp.length,
-                info.dstPort,
-            )
+        val valid = ConnectionOwnerResolver.isValidUid(uid)
+        val drop = dropUnattributedSyn(requireValidUid, info.isTcpSyn, valid)
+        if (drop) {
+            val c = synUnknownUidSample.incrementAndGet()
+            if (c == 1L || (c and 0x3F) == 0L) {
+                Timber.w(
+                    "%s SYN unknown UID — drop (sample #%d dest_len=%d port=%d)",
+                    label,
+                    c,
+                    info.dstIp.length,
+                    info.dstPort,
+                )
+            }
         }
-        return false
+        return !drop
     }
 
     /**
@@ -1067,6 +1100,19 @@ class TunDnsMux(
 
         private fun pendingQnameKey(srcPort: Int, queryId: Int): Long =
             (srcPort.toLong() and 0xffffL shl 16) or (queryId.toLong() and 0xffffL)
+
+        /**
+         * SYN attribution gate truth table (data-plane audit H1): drop only
+         * when the plane requires attribution AND the packet is a SYN AND
+         * the owner UID did not resolve. Non-SYN passes (admitted at SYN);
+         * planes with a downstream bridge gate pass everything here and let
+         * the bridge refuse/re-check (its retry windows are wider).
+         */
+        internal fun dropUnattributedSyn(
+            requireValidUid: Boolean,
+            isTcpSyn: Boolean,
+            uidValid: Boolean,
+        ): Boolean = requireValidUid && isTcpSyn && !uidValid
 
         /**
          * Build a TC=1 truncated copy of [response] into [out]: same header

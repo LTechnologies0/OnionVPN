@@ -232,6 +232,10 @@ class OnionmasqTunForwarder(
                     torDnsPort = torDnsPort,
                     synthesizeOnionAutomap = synthesizeOnionAutomap,
                     automapHevFd = automapMuxEnd,
+                    // Clearnet TCP enters smoltcp directly — no SocksUidBridge
+                    // re-check downstream (only Automap dests divert there).
+                    // Unattributed SYNs must drop at the mux (data-plane H1).
+                    requireValidUidForTorSyn = true,
                     onFatal = { error ->
                         Timber.e(error, "TunDnsMux died (onionmasq path)")
                         onFatal?.invoke(error)
