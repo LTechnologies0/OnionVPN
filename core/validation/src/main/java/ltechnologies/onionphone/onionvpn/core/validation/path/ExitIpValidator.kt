@@ -9,6 +9,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ltechnologies.onionphone.onionvpn.core.model.SocksJavaProxyAuth
@@ -39,7 +40,8 @@ object ExitIpValidator {
     /** Exit-ip JSON is ~200 bytes; cap guards against unbounded .string() allocation. */
     private const val MAX_RESPONSE_BYTES = 64 * 1024
     private val IPV4_REGEX = Regex("""^(\d{1,3}\.){3}\d{1,3}$""")
-    private val httpClients = java.util.concurrent.ConcurrentHashMap<Int, OkHttpClient>()
+    /** Single-entry client cache keyed by (host, port); displaced clients evicted. */
+    private val cachedClient = AtomicReference<Pair<Pair<String, Int>, OkHttpClient>?>(null)
 
     suspend fun validate(
         context: Context,
@@ -74,8 +76,9 @@ object ExitIpValidator {
         socksPass: String,
     ): TorCheckResult {
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort))
-        val client = httpClients.getOrPut(socksPort) {
-            OkHttpClient.Builder()
+        val key = socksHost to socksPort
+        val client = cachedClient.get()?.takeIf { it.first == key }?.second
+            ?: OkHttpClient.Builder()
                 .proxy(proxy)
                 .dns(TorSocksDns)
                 // Tor SocksTimeout anchor (120s): SOCKS CONNECT may build a
@@ -91,7 +94,12 @@ object ExitIpValidator {
                 .retryOnConnectionFailure(true)
                 .applyTorClientHardening()
                 .build()
-        }
+                .also { built ->
+                    val prev = cachedClient.getAndSet(key to built)
+                    if (prev != null && prev.first != key) {
+                        evictQuietly(prev.second)
+                    }
+                }
         return SocksJavaProxyAuth.withCredentials(socksUser, socksPass, socksPort) {
             try {
                 val body = client.newCall(
@@ -118,6 +126,12 @@ object ExitIpValidator {
                 TorCheckResult(null, null, error.message ?: "check.torproject.org unreachable")
             }
         }
+    }
+
+    /** Release a displaced cached client's pooled connections + dispatcher threads. */
+    private fun evictQuietly(client: OkHttpClient) {
+        runCatching { client.connectionPool.evictAll() }
+        runCatching { client.dispatcher.executorService.shutdown() }
     }
 
     /** Read at most [maxBytes] of body as UTF-8; null when absent/oversize. */
