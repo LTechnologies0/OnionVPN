@@ -994,16 +994,28 @@ class TunnelForegroundService : Service() {
         // death paths that skip STOP/REVOKED.
         if (teardownOnce.compareAndSet(false, true)) {
             runCatching {
-                runBlocking(Dispatchers.IO) {
-                    val phase = _snapshot.value.phase
-                    if (phase != TunnelPhase.Idle && phase != TunnelPhase.Stopping) {
-                        Timber.w("onDestroy teardown — phase was %s", phase)
-                        teardownModules(
-                            resetSnapshot = false,
-                            phase = TunnelPhase.Idle,
-                            lastError = null,
-                        )
+                // onDestroy runs on the main thread: bound the teardown wait so
+                // a wedged module (e.g. stuck Tor control socket) cannot block
+                // it indefinitely and ANR mid-teardown, orphaning child processes.
+                val completed = runBlocking(Dispatchers.IO) {
+                    withTimeoutOrNull(ON_DESTROY_TEARDOWN_TIMEOUT_MS) {
+                        val phase = _snapshot.value.phase
+                        if (phase != TunnelPhase.Idle && phase != TunnelPhase.Stopping) {
+                            Timber.w("onDestroy teardown — phase was %s", phase)
+                            teardownModules(
+                                resetSnapshot = false,
+                                phase = TunnelPhase.Idle,
+                                lastError = null,
+                            )
+                        }
+                        true
                     }
+                }
+                if (completed != true) {
+                    Timber.w(
+                        "onDestroy teardown timed out after %d ms — continuing shutdown",
+                        ON_DESTROY_TEARDOWN_TIMEOUT_MS,
+                    )
                 }
             }.onFailure { Timber.w(it, "onDestroy teardown failed") }
         }
@@ -2411,6 +2423,8 @@ class TunnelForegroundService : Service() {
         private const val VALIDATION_INTERVAL_MS = 45_000L
         private const val TOR_NATIVE_PACKAGE_REBIND_DEBOUNCE_MS = 1_500L
         private const val VALIDATION_TIMEOUT_MS = 120_000L
+        /** Main-thread bound for the synchronous onDestroy teardown. */
+        private const val ON_DESTROY_TEARDOWN_TIMEOUT_MS = 8_000L
         /**
          * Bootstrap / validation budget before Connected holds the lock open-ended.
          * Must cover onionmasq bootstrap (240s) + validation + slack.
