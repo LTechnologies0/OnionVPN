@@ -482,7 +482,7 @@ class SocksUidBridge(
         // Clearnet IPv6 literal: prefer cached/live DNSCrypt IPv4 (Happy Eyeballs → IPv4).
         if (host.indexOf(':') >= 0) {
             DnsHostnameCache.lookup(host)?.let { name ->
-                DnsHostnameCache.ipv4ForHostname(name)?.let { return it }
+                cachedPinRoutable(name)?.let { return it }
                 pinClearnetViaDnsCrypt(name)?.let { return it }
             }
             VpnForwarderDebug.socksLog { "SocksUidBridge drop clearnet IPv6 without DNSCrypt A" }
@@ -490,12 +490,28 @@ class SocksUidBridge(
         }
         if (TunnelEndpoints.isOnionLikeHostname(host)) return host
         // Hostname CONNECT — pin to torrified A-record (cache or DNSCrypt stub).
-        DnsHostnameCache.ipv4ForHostname(host)?.let { return it }
+        cachedPinRoutable(host)?.let { return it }
         repeat(DNS_REWRITE_RETRY) {
             LockSupport.parkNanos(DNS_REWRITE_PARK_NS)
-            DnsHostnameCache.ipv4ForHostname(host)?.let { return it }
+            cachedPinRoutable(host)?.let { return it }
         }
         return pinClearnetViaDnsCrypt(host)
+    }
+
+    /**
+     * Cached clearnet pin, refused when blackholed (M1) — parity with the
+     * live [pinClearnetViaDnsCrypt] check below and the PAC bridge. The
+     * cache also refuses to store such pins; this guards the CONNECT path
+     * regardless of how a pin arrived.
+     */
+    private fun cachedPinRoutable(hostname: String): String? {
+        val ip = DnsHostnameCache.ipv4ForHostname(hostname) ?: return null
+        val ipInt = TunnelEndpoints.parseIpv4Literal(ip)
+        if (ipInt != null && TorNetPolicy.mustBlackholeIpv4Destination(ipInt)) {
+            VpnForwarderDebug.socksLog { "SocksUidBridge cached pin blackholed — ignore" }
+            return null
+        }
+        return ip
     }
 
     /** Live DNSCrypt A lookup — never Tor DNSPort / exit DNS for clearnet. */

@@ -53,6 +53,22 @@ class DnsHostnameCacheTest {
         assertEquals("5.6.7.8", DnsHostnameCache.ipv4ForHostname("cdn.example.com"))
     }
 
+    /** Data-plane M1: blackholed (private/LAN/CGNAT/loopback) answers never pin. */
+    @Test
+    fun blackholedAnswersNeverPin() {
+        DnsHostnameCache.put("192.168.1.5", "lan.example.com", ttlMs = 60_000L)
+        DnsHostnameCache.put("100.64.0.9", "cgnat.example.com", ttlMs = 60_000L)
+        DnsHostnameCache.put("127.0.0.1", "loop.example.com", ttlMs = 60_000L)
+        DnsHostnameCache.put("169.254.1.1", "ll.example.com", ttlMs = 60_000L)
+        assertNull(DnsHostnameCache.ipv4ForHostname("lan.example.com"))
+        assertNull(DnsHostnameCache.ipv4ForHostname("cgnat.example.com"))
+        assertNull(DnsHostnameCache.ipv4ForHostname("loop.example.com"))
+        assertNull(DnsHostnameCache.ipv4ForHostname("ll.example.com"))
+        // A later routable answer can still pin (refusal is per-answer, not sticky).
+        DnsHostnameCache.put("93.184.216.34", "lan.example.com", ttlMs = 60_000L)
+        assertEquals("93.184.216.34", DnsHostnameCache.ipv4ForHostname("lan.example.com"))
+    }
+
     /** Data-plane H2: learned TTLs clamp to 1h (was 10 years — poison durability). */
     @Test
     fun learnedTtlClampedToOneHour() {

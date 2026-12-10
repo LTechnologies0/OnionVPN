@@ -68,7 +68,14 @@ object DnsHostnameCache {
         }
         // Prefer first LIVE IPv4 A for clearnet pin; ignore AAAA / Automap
         // virtuals here. An expired pin may be replaced by a fresh answer.
-        if (TunnelEndpoints.parseIpv4Literal(ip) != null && !TunnelEndpoints.isAutomapVirtual(ip)) {
+        // M1: never pin blackholed (private/LAN/CGNAT/…) answers — a
+        // split-horizon or rebinding reply must not become a torrified pin
+        // (the pin is what SocksUidBridge CONNECTs to). The reverse
+        // ip→host learning above is unaffected (attribution only, no dial).
+        val ipInt = TunnelEndpoints.parseIpv4Literal(ip)
+        if (ipInt != null && !TunnelEndpoints.isAutomapVirtual(ip) &&
+            !TorNetPolicy.mustBlackholeIpv4Destination(ipInt)
+        ) {
             val existing = hostToIpv4[host]
             when {
                 existing == null -> hostToIpv4.putIfAbsent(host, PinEntry(ip, expiresAtMs))
@@ -105,6 +112,14 @@ object DnsHostnameCache {
         if (host.isBlank()) return null
         val pin = hostToIpv4[host] ?: return null
         if (isExpired(pin.expiresAtMs, System.currentTimeMillis())) {
+            hostToIpv4.remove(host, pin)
+            return null
+        }
+        // Defense-in-depth (M1): a blackholed pin must never be handed to a
+        // CONNECT path, however it got in. Evict + miss (live resolve then
+        // re-checks and refuses blackholed answers itself).
+        val ipInt = TunnelEndpoints.parseIpv4Literal(pin.ip)
+        if (ipInt != null && TorNetPolicy.mustBlackholeIpv4Destination(ipInt)) {
             hostToIpv4.remove(host, pin)
             return null
         }
