@@ -169,7 +169,14 @@ internal class TorControlTransport(
             try {
                 while (running.get()) {
                     val line = reader?.readLine() ?: break
-                    if (line.startsWith("650 ") || line.startsWith("650-")) {
+                    // Async demux (control audit #1): a `650 `-prefixed line
+                    // INSIDE a `250+…` data block is body data (circuit/
+                    // stream ID 650), not an async reply — the old check ran
+                    // before the data-block state was consulted and stole
+                    // those entries from GETINFO replies. Snapshot the flag
+                    // under replyLock; dispatch outside it.
+                    val inData = synchronized(replyLock) { inMultilineData }
+                    if (isAsyncDemuxLine(line, inData)) {
                         onAsyncPayload(line.substring(4))
                         continue
                     }
@@ -238,5 +245,14 @@ internal class TorControlTransport(
     companion object {
         /** Cap multiline GETINFO bodies so a hostile/buggy Tor cannot OOM the app. */
         private const val MAX_REPLY_LINES = 8_192
+
+        /**
+         * True when [line] is an async `650` reply to demultiplex now.
+         * Inside a `250+…` data block ([inMultilineData]) every line —
+         * including `650 ` circuit/stream entries — is body data and must
+         * go to the reply buffer verbatim (control audit #1).
+         */
+        internal fun isAsyncDemuxLine(line: String, inMultilineData: Boolean): Boolean =
+            !inMultilineData && (line.startsWith("650 ") || line.startsWith("650-"))
     }
 }
