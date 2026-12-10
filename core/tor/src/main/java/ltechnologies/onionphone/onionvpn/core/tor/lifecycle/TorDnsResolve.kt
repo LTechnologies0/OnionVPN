@@ -1,9 +1,12 @@
 package ltechnologies.onionphone.onionvpn.core.tor.lifecycle
 
+import java.io.DataInputStream
+import java.io.DataOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.concurrent.ThreadLocalRandom
 import kotlin.math.min
@@ -18,6 +21,9 @@ import timber.log.Timber
  * Tor-side resolve path (never clearnet DNS).
  */
 object TorDnsResolve {
+    private const val UDP_RESPONSE_CAP = 4096
+    private const val TCP_RESPONSE_CAP = 65_535
+
     fun resolveA(
         hostname: String,
         dnsPort: Int,
@@ -42,7 +48,7 @@ object TorDnsResolve {
                     dnsPort,
                 ),
             )
-            val buf = ByteArray(512)
+            val buf = ByteArray(UDP_RESPONSE_CAP)
             val resp = DatagramPacket(buf, buf.size)
             val deadlineNs = System.nanoTime() + sock.soTimeout * 1_000_000L
             while (System.nanoTime() < deadlineNs) {
@@ -67,6 +73,11 @@ object TorDnsResolve {
                     OpTrace.warn("tor", err)
                     throw IllegalStateException(err)
                 }
+                if (flags and 0x0200 != 0) {
+                    // TC: response truncated at the advertised UDP size —
+                    // retry the same query over TCP (RFC 1035 §4.2.2).
+                    return resolveViaTcp(query, id, dnsHost, dnsPort, deadlineNs)
+                }
                 val ip = parseFirstA(buf, resp.length)
                 if (ip == null) {
                     val err = "DNSPort returned no A"
@@ -84,17 +95,67 @@ object TorDnsResolve {
         }
     }
 
+    /** TCP retry after a TC-truncated UDP response — same query, length-prefixed. */
+    private fun resolveViaTcp(
+        query: ByteArray,
+        id: Int,
+        dnsHost: String,
+        dnsPort: Int,
+        deadlineNs: Long,
+    ): String {
+        val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+        try {
+            Socket().use { sock ->
+                sock.connect(
+                    InetSocketAddress(InetAddress.getByName(dnsHost), dnsPort),
+                    remainingMs.toInt().coerceAtMost(30_000),
+                )
+                sock.soTimeout = remainingMs.toInt().coerceAtMost(120_000)
+                val out = DataOutputStream(sock.getOutputStream())
+                out.writeShort(query.size)
+                out.write(query)
+                out.flush()
+                val input = DataInputStream(sock.getInputStream())
+                val len = input.readUnsignedShort()
+                require(len in 12..TCP_RESPONSE_CAP) { "bad TCP DNS length $len" }
+                val buf = ByteArray(len)
+                input.readFully(buf)
+                val respId = ((buf[0].toInt() and 0xff) shl 8) or (buf[1].toInt() and 0xff)
+                if (respId != id) throw IllegalStateException("DNSPort TCP TXID mismatch")
+                val flags = ((buf[2].toInt() and 0xff) shl 8) or (buf[3].toInt() and 0xff)
+                if (flags and 0x8000 == 0) throw IllegalStateException("DNSPort TCP non-response")
+                if (flags and 0x000f != 0) {
+                    throw IllegalStateException("DNSPort TCP RCODE=${flags and 0x000f}")
+                }
+                val ip = parseFirstA(buf, buf.size)
+                    ?: throw IllegalStateException("DNSPort TCP returned no A")
+                Timber.d("DNSPort RESOLVE ok (TCP retry after TC)")
+                return ip
+            }
+        } catch (e: IllegalStateException) {
+            Timber.w(e, "DNSPort TCP retry failed")
+            OpTrace.warn("tor", "DNSPort TCP retry failed")
+            throw e
+        } catch (e: Exception) {
+            val err = "DNSPort TCP retry failed: ${e.javaClass.simpleName}"
+            Timber.w(e, err)
+            OpTrace.warn("tor", err)
+            throw IllegalStateException(err, e)
+        }
+    }
+
     private fun buildQuery(hostname: String, id: Int): ByteArray {
         val labels = hostname.split('.').filter { it.isNotEmpty() }
         val nameLen = labels.sumOf { 1 + it.length } + 1
-        val packet = ByteArray(12 + nameLen + 4)
+        // +11: EDNS0 OPT additional (root name, type, class=4096, ttl, rdlen).
+        val packet = ByteArray(12 + nameLen + 4 + 11)
         val bb = ByteBuffer.wrap(packet)
         bb.putShort(id.toShort())
         bb.putShort(0x0100) // RD
         bb.putShort(1) // QDCOUNT
-        bb.putShort(0)
-        bb.putShort(0)
-        bb.putShort(0)
+        bb.putShort(0) // ANCOUNT
+        bb.putShort(0) // NSCOUNT
+        bb.putShort(1) // ARCOUNT (EDNS OPT)
         for (label in labels) {
             val bytes = label.toByteArray(Charsets.US_ASCII)
             require(bytes.size in 1..63) { "bad DNS label: $label" }
@@ -104,6 +165,13 @@ object TorDnsResolve {
         bb.put(0)
         bb.putShort(1) // TYPE A
         bb.putShort(1) // CLASS IN
+        // EDNS0 OPT: advertise 4096-byte UDP responses so Arti/DNSPort does
+        // not truncate multi-record A answers at the classic 512 bytes.
+        bb.put(0) // root owner name
+        bb.putShort(41) // TYPE OPT
+        bb.putShort(UDP_RESPONSE_CAP.toShort()) // CLASS = sender UDP payload size
+        bb.putInt(0) // TTL (EDNS options none)
+        bb.putShort(0) // RDLEN
         return packet
     }
 

@@ -77,6 +77,114 @@ class TorDnsResolveTest {
         }
     }
 
+    @Test
+    fun resolveA_retriesOverTcpAfterTcTruncation() {
+        val udpSock = DatagramSocket(0, java.net.InetAddress.getByName("127.0.0.1"))
+        val port = udpSock.localPort
+        val tcpServer = java.net.ServerSocket(port, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        val executor = Executors.newSingleThreadExecutor()
+        val sawEdnsOpt = java.util.concurrent.atomic.AtomicBoolean(false)
+        executor.execute {
+            // UDP: capture query, answer TC=1 with no answers.
+            val buf = ByteArray(4096)
+            val req = DatagramPacket(buf, buf.size)
+            udpSock.soTimeout = 5_000
+            udpSock.receive(req)
+            sawEdnsOpt.set((buf[11].toInt() and 0xff) == 1) // ARCOUNT=1 (EDNS OPT)
+            val id0 = buf[0]
+            val id1 = buf[1]
+            val nameEnd = findNameEnd(buf, 12)
+            val qLen = nameEnd - 12 + 4
+            udpSock.send(
+                DatagramPacket(
+                    buildResponse(id0, id1, buf, qLen, flagsHi = 0x82.toByte(), anCount = 0),
+                    12 + qLen,
+                    req.address,
+                    req.port,
+                ),
+            )
+            // TCP: read length-prefixed query, answer with full A response.
+            tcpServer.soTimeout = 5_000
+            tcpServer.accept().use { conn ->
+                val input = java.io.DataInputStream(conn.getInputStream())
+                val len = input.readUnsignedShort()
+                val q = ByteArray(len)
+                input.readFully(q)
+                val resp = buildResponse(
+                    q[0],
+                    q[1],
+                    q,
+                    qLen,
+                    flagsHi = 0x81.toByte(),
+                    anCount = 1,
+                    withAnswer = true,
+                )
+                val out = java.io.DataOutputStream(conn.getOutputStream())
+                out.writeShort(resp.size)
+                out.write(resp)
+                out.flush()
+            }
+        }
+        try {
+            val ip = TorDnsResolve.resolveA(
+                hostname = "example.com",
+                dnsPort = port,
+                timeoutMs = 5_000,
+                dnsHost = "127.0.0.1",
+            )
+            assertEquals("192.0.2.1", ip)
+            assertTrue("query must advertise EDNS OPT (ARCOUNT=1)", sawEdnsOpt.get())
+        } finally {
+            runCatching { udpSock.close() }
+            runCatching { tcpServer.close() }
+            executor.shutdownNow()
+            executor.awaitTermination(2, TimeUnit.SECONDS)
+        }
+    }
+
+    /** Build header+question response; optionally one A answer 192.0.2.1. */
+    private fun buildResponse(
+        id0: Byte,
+        id1: Byte,
+        src: ByteArray,
+        qLen: Int,
+        flagsHi: Byte,
+        anCount: Int,
+        withAnswer: Boolean = false,
+    ): ByteArray {
+        val extra = if (withAnswer) 16 else 0
+        val resp = ByteArray(12 + qLen + extra)
+        resp[0] = id0
+        resp[1] = id1
+        resp[2] = flagsHi // QR (+TC or RD/RA bits per test)
+        resp[3] = 0x80.toByte()
+        resp[4] = 0
+        resp[5] = 1 // QD
+        resp[6] = 0
+        resp[7] = anCount.toByte()
+        System.arraycopy(src, 12, resp, 12, qLen)
+        if (withAnswer) {
+            var o = 12 + qLen
+            resp[o++] = 0xC0.toByte()
+            resp[o++] = 12
+            resp[o++] = 0
+            resp[o++] = 1
+            resp[o++] = 0
+            resp[o++] = 1
+            resp[o++] = 0
+            resp[o++] = 0
+            resp[o++] = 0
+            resp[o++] = 60
+            resp[o++] = 0
+            resp[o++] = 4
+            resp[o++] = 192.toByte()
+            resp[o++] = 0
+            resp[o++] = 2
+            resp[o++] = 1
+        }
+        return resp
+    }
+
     private fun findNameEnd(buf: ByteArray, start: Int): Int {
         var i = start
         while (i < buf.size) {

@@ -821,13 +821,29 @@ class TunDnsMux(
                 )
             }
 
+            // Oversize reply (>MTU): synthesize a TC=1 truncated response
+            // (header + echoed question, zero answer counts) so the stub
+            // resolver retries over TCP instead of hanging on a silent drop.
             val replyLen = buildDnsReplyInto(
                 request = packet,
                 requestLen = length,
                 dnsPayload = scratch.responseBuf,
                 dnsLen = response.length,
                 out = scratch.replyBuf,
-            ) ?: return
+            ) ?: run {
+                val tcLen = buildTruncatedResponse(
+                    scratch.responseBuf,
+                    response.length,
+                    scratch.tcBuf,
+                ) ?: return
+                buildDnsReplyInto(
+                    request = packet,
+                    requestLen = length,
+                    dnsPayload = scratch.tcBuf,
+                    dnsLen = tcLen,
+                    out = scratch.replyBuf,
+                ) ?: return
+            }
             synchronized(tunWriteLock) {
                 if (!running.get()) return
                 tunOut.write(scratch.replyBuf, 0, replyLen)
@@ -982,6 +998,8 @@ class TunDnsMux(
     private class DnsScratch {
         val responseBuf = ByteArray(DNS_RESPONSE_CAP)
         val replyBuf = ByteArray(MTU)
+        /** TC-synthesis payload (header+question) — distinct from response/reply bufs. */
+        val tcBuf = ByteArray(MTU)
         private var socket: DatagramSocket? = null
 
         fun socket(): DatagramSocket {
@@ -1029,5 +1047,51 @@ class TunDnsMux(
 
         private fun pendingQnameKey(srcPort: Int, queryId: Int): Long =
             (srcPort.toLong() and 0xffffL shl 16) or (queryId.toLong() and 0xffffL)
+
+        /**
+         * Build a TC=1 truncated copy of [response] into [out]: same header
+         * (TC set, AN/NS/AR counts zeroed, RCODE/RA preserved) + echoed
+         * question section. @return payload length, or null if the question
+         * section is malformed or does not fit [out].
+         */
+        internal fun buildTruncatedResponse(response: ByteArray, length: Int, out: ByteArray): Int? {
+            if (length < 12 || out.size < 12) return null
+            val qdCount = ((response[4].toInt() and 0xff) shl 8) or (response[5].toInt() and 0xff)
+            var pos = 12
+            repeat(qdCount.coerceAtMost(8)) {
+                // Walk one QNAME: labels, terminator, or compression pointer
+                // (pointers end the name in-place; target bytes not followed).
+                var guard = 0
+                while (true) {
+                    if (pos >= length || ++guard > length) return null
+                    val labelLen = response[pos].toInt() and 0xff
+                    when {
+                        labelLen == 0 -> {
+                            pos++
+                            break
+                        }
+                        labelLen and 0xC0 == 0xC0 -> {
+                            pos += 2
+                            break
+                        }
+                        labelLen and 0xC0 != 0 -> return null
+                        else -> {
+                            pos += 1 + labelLen
+                            if (pos > length) return null
+                        }
+                    }
+                }
+                pos += 4 // QTYPE + QCLASS
+                if (pos > length) return null
+            }
+            if (pos > out.size) return null
+            System.arraycopy(response, 0, out, 0, 12)
+            out[2] = (out[2].toInt() or 0x02).toByte() // TC
+            out[6] = 0; out[7] = 0 // ANCOUNT
+            out[8] = 0; out[9] = 0 // NSCOUNT
+            out[10] = 0; out[11] = 0 // ARCOUNT
+            if (pos > 12) System.arraycopy(response, 12, out, 12, pos - 12)
+            return pos
+        }
     }
 }
