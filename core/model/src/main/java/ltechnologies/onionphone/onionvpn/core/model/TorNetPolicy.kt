@@ -178,12 +178,12 @@ object TorNetPolicy {
     }
 
     fun isValidIpv6Literal(host: String): Boolean {
+        // Strict numeric parse only (data-plane LOW): getByName falls back
+        // to a clearnet DNS lookup for non-literal colon strings, and this
+        // validator is reachable pre-auth (PAC dest check before UID).
         if (host.isEmpty() || host.indexOf(':') < 0) return false
         if (host.any { it <= ' ' }) return false
-        return runCatching {
-            val raw = java.net.InetAddress.getByName(host).address
-            raw.size == 16
-        }.getOrDefault(false)
+        return TunnelEndpoints.parseIpv6LiteralBytes(host) != null
     }
 
     /**

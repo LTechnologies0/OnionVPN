@@ -73,60 +73,130 @@ object TunnelEndpoints {
      * Excludes the VPN client ULA prefix so TUN/LAN ULA are never treated as Automap.
      */
     fun isAutomapVirtualIpv6(hostAddress: String): Boolean {
-        if (hostAddress.indexOf(':') < 0) return false
-        return runCatching {
-            val raw = java.net.InetAddress.getByName(hostAddress).address
-            if (raw.size != 16) return@runCatching false
-            // Exclude OnionVPN TUN ULA fd00:8:8:8::/64
-            if (raw[0] == 0xfd.toByte() && raw[1] == 0x00.toByte() &&
-                raw[2] == 0x08.toByte() && raw[3] == 0x08.toByte() &&
-                raw[4] == 0x08.toByte() && raw[5] == 0x08.toByte()
-            ) {
-                return@runCatching false
-            }
-            // fd12:4e4b:6f6e::/48
-            raw[0] == 0xfd.toByte() &&
-                raw[1] == 0x12.toByte() &&
-                raw[2] == 0x4e.toByte() &&
-                raw[3] == 0x4b.toByte() &&
-                raw[4] == 0x6f.toByte() &&
-                raw[5] == 0x6e.toByte()
-        }.getOrDefault(false)
+        // Strict numeric parse — getByName would DNS-resolve non-literals.
+        val raw = parseIpv6LiteralBytes(hostAddress) ?: return false
+        // Exclude OnionVPN TUN ULA fd00:8:8:8::/64
+        if (raw[0] == 0xfd.toByte() && raw[1] == 0x00.toByte() &&
+            raw[2] == 0x08.toByte() && raw[3] == 0x08.toByte() &&
+            raw[4] == 0x08.toByte() && raw[5] == 0x08.toByte()
+        ) {
+            return false
+        }
+        // fd12:4e4b:6f6e::/48
+        return raw[0] == 0xfd.toByte() &&
+            raw[1] == 0x12.toByte() &&
+            raw[2] == 0x4e.toByte() &&
+            raw[3] == 0x4b.toByte() &&
+            raw[4] == 0x6f.toByte() &&
+            raw[5] == 0x6e.toByte()
     }
 
     fun isAutomapVirtual(hostAddress: String): Boolean =
         isAutomapVirtualIpv4(hostAddress) || isAutomapVirtualIpv6(hostAddress)
 
+    /**
+     * Strict dotted-quad parse (data-plane LOW): exactly 4 labels of 1–3
+     * decimal digits, no empty labels ("1..2.3", leading/trailing dots —
+     * previously accepted as 0), no leading zeros ("01" — octal ambiguity
+     * vs inet_aton-style parsers downstream), each ≤ 255. The label-length
+     * cap bounds `cur` ≤ 9999 mid-parse, so no overflow on long digit runs.
+     */
     fun parseIpv4Literal(hostAddress: String): Int? {
-        var a = -1
-        var b = -1
-        var c = -1
-        var d = -1
+        if (hostAddress.isEmpty()) return null
+        var result = 0
         var cur = 0
+        var labelLen = 0
+        var labelStart = 0
         var dots = 0
-        for (ch in hostAddress) {
-            when (ch) {
+        for (i in hostAddress.indices) {
+            when (val ch = hostAddress[i]) {
                 '.' -> {
-                    when (dots) {
-                        0 -> a = cur
-                        1 -> b = cur
-                        2 -> c = cur
-                        else -> return null
-                    }
-                    cur = 0
+                    if (labelLen == 0) return null
+                    if (labelLen > 1 && hostAddress[labelStart] == '0') return null
+                    if (cur > 255) return null
+                    result = (result shl 8) or cur
                     dots++
+                    if (dots > 3) return null
+                    cur = 0
+                    labelLen = 0
+                    labelStart = i + 1
                 }
                 in '0'..'9' -> {
+                    labelLen++
+                    if (labelLen > 3) return null
                     cur = cur * 10 + (ch - '0')
-                    if (cur > 255) return null
                 }
                 else -> return null
             }
         }
-        if (dots != 3) return null
-        d = cur
-        if (a < 0 || b < 0 || c < 0 || d < 0) return null
-        return (a shl 24) or (b shl 16) or (c shl 8) or d
+        if (dots != 3 || labelLen == 0) return null
+        if (labelLen > 1 && hostAddress[labelStart] == '0') return null
+        if (cur > 255) return null
+        return (result shl 8) or cur
+    }
+
+    /**
+     * Strict numeric IPv6 parse → 16 address bytes, or null. NO name
+     * resolution (data-plane LOW): [java.net.InetAddress.getByName] falls
+     * back to a clearnet DNS lookup for non-literal colon strings
+     * ("example.com:80"), reachable pre-auth via PAC dest validation.
+     * Accepts "::" compression (≤1) and a trailing embedded IPv4 group;
+     * rejects zones ("%eth0"), empty groups, >4-hex groups, wrong totals.
+     */
+    fun parseIpv6LiteralBytes(host: String): ByteArray? {
+        if (host.isEmpty() || host.length > 45 || host.indexOf(':') < 0) return null
+        val dc = host.indexOf("::")
+        if (dc >= 0 && host.indexOf("::", dc + 2) >= 0) return null
+        val head = if (dc >= 0) host.substring(0, dc) else host
+        val tail = if (dc >= 0) host.substring(dc + 2) else ""
+        val headGroups = parseIpv6Groups(head, allowTrailingIpv4 = dc < 0) ?: return null
+        val tailGroups = parseIpv6Groups(tail, allowTrailingIpv4 = true) ?: return null
+        val total = headGroups.size + tailGroups.size
+        if (dc >= 0) {
+            if (total > 7) return null // "::" must compress at least one group
+        } else if (total != 8) {
+            return null
+        }
+        val groups = IntArray(8)
+        headGroups.forEachIndexed { index, value -> groups[index] = value }
+        val tailOffset = 8 - tailGroups.size
+        tailGroups.forEachIndexed { index, value -> groups[tailOffset + index] = value }
+        val out = ByteArray(16)
+        for (i in 0 until 8) {
+            out[2 * i] = (groups[i] ushr 8).toByte()
+            out[2 * i + 1] = groups[i].toByte()
+        }
+        return out
+    }
+
+    /** Parse colon-separated IPv6 groups; embedded IPv4 (2 groups) only as the final token. */
+    private fun parseIpv6Groups(part: String, allowTrailingIpv4: Boolean): List<Int>? {
+        if (part.isEmpty()) return emptyList()
+        val tokens = part.split(':')
+        val groups = ArrayList<Int>(tokens.size + 1)
+        for ((index, token) in tokens.withIndex()) {
+            if (token.isEmpty()) return null
+            if (token.indexOf('.') >= 0) {
+                if (!allowTrailingIpv4 || index != tokens.lastIndex) return null
+                val v4 = parseIpv4Literal(token) ?: return null
+                groups.add((v4 ushr 16) and 0xffff)
+                groups.add(v4 and 0xffff)
+                continue
+            }
+            if (token.length > 4) return null
+            var value = 0
+            for (ch in token) {
+                val digit = when (ch) {
+                    in '0'..'9' -> ch - '0'
+                    in 'a'..'f' -> ch - 'a' + 10
+                    in 'A'..'F' -> ch - 'A' + 10
+                    else -> return null
+                }
+                value = (value shl 4) or digit
+            }
+            groups.add(value)
+        }
+        return groups
     }
 
     /**
