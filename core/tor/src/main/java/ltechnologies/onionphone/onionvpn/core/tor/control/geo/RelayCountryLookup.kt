@@ -33,11 +33,30 @@ class RelayCountryLookup(
      */
     private val countryByFp = ConcurrentHashMap<String, String>()
     private val ipByFp = ConcurrentHashMap<String, String>()
+
+    /**
+     * When each [UNKNOWN_CC] sentinel was stored (audit #18). The sentinel
+     * used to be forever: one transient miss (control busy, consensus not
+     * downloaded yet, GeoIP file still loading) pinned a relay's country
+     * to unknown for the process lifetime. Sentinels now expire after
+     * [UNKNOWN_CC_TTL_MS] and are re-probed.
+     */
+    private val unknownSinceMs = ConcurrentHashMap<String, Long>()
+
     private val fpAccessOrder = java.util.ArrayDeque<String>()
     private val geoIpAvailable = AtomicBoolean(true)
     private val geoIpProbed = AtomicBoolean(false)
-    /** After Tor returns 552 Unrecognized for `ns/id/`, skip further GETINFO ns probes. */
-    private val nsIdUnsupported = AtomicBoolean(false)
+
+    /** Last GeoIP probe time; negative results re-probe (audit #18). */
+    @Volatile private var geoIpLastProbeMs: Long = 0L
+
+    /**
+     * Wall-clock until which `ns/id` probes are suppressed after a
+     * 552-Unrecognized reply (audit #18). Was a permanent latch: one
+     * transient/unknown-fingerprint 552 disabled ns/id for the process
+     * lifetime. Now expires after [NS_ID_SUPPRESS_MS].
+     */
+    @Volatile private var nsIdSuppressedUntilMs: Long = 0L
     private val consensusLock = Any()
     private var consensusIpByIdentityB64: Map<String, String> = emptyMap()
     private var consensusLoadedAtMs: Long = 0L
@@ -66,11 +85,24 @@ class RelayCountryLookup(
             ?: return null
         // Hit (including UNKNOWN_CC sentinel) vs miss (null get).
         countryByFp[fp]?.let { cached ->
-            touchFp(fp)
-            return cached.ifEmpty { null }
+            if (cached.isNotEmpty()) {
+                touchFp(fp)
+                return cached
+            }
+            // Unknown sentinel (audit #18): honor it only inside the TTL;
+            // after expiry fall through and re-probe instead of pinning
+            // a transient miss forever.
+            if (!shouldRetryUnknown(unknownSinceMs[fp], System.currentTimeMillis())) {
+                touchFp(fp)
+                return null
+            }
+            countryByFp.remove(fp, UNKNOWN_CC)
+            unknownSinceMs.remove(fp)
         }
+        // Disconnected / GeoIP-negative are transient states, not answers:
+        // return null WITHOUT caching a sentinel (audit #18). The GeoIP
+        // probe itself re-runs on its own bounded cadence.
         if (!control.isConnected || !ensureGeoIpAvailable()) {
-            countryByFp[fp] = UNKNOWN_CC
             return null
         }
         val cc = runCatching {
@@ -81,7 +113,13 @@ class RelayCountryLookup(
         }.onFailure { err ->
             Timber.v("Relay country lookup miss for %s (%s)", fp.take(8), err.message)
         }.getOrNull()
-        countryByFp[fp] = cc ?: UNKNOWN_CC
+        if (cc == null) {
+            countryByFp[fp] = UNKNOWN_CC
+            unknownSinceMs[fp] = System.currentTimeMillis()
+        } else {
+            countryByFp[fp] = cc
+            unknownSinceMs.remove(fp)
+        }
         touchFp(fp)
         return cc
     }
@@ -94,42 +132,72 @@ class RelayCountryLookup(
                 val evict = fpAccessOrder.removeFirst()
                 countryByFp.remove(evict)
                 ipByFp.remove(evict)
+                unknownSinceMs.remove(evict)
             }
         }
     }
 
     private fun ensureGeoIpAvailable(): Boolean {
-        if (geoIpProbed.get()) return geoIpAvailable.get()
+        // Audit #18: a positive probe may latch (loaded GeoIP stays
+        // loaded), but a NEGATIVE first probe (GeoIP file still loading
+        // during bootstrap, or the probe command itself failed) must
+        // re-probe on a bounded cadence instead of disabling country
+        // lookup for the process lifetime.
+        if (!shouldReprobeGeoIp(
+                geoIpProbed.get(), geoIpAvailable.get(), geoIpLastProbeMs,
+                System.currentTimeMillis(),
+            )
+        ) {
+            return geoIpAvailable.get()
+        }
         synchronized(geoIpProbed) {
-            if (geoIpProbed.get()) return geoIpAvailable.get()
+            val now = System.currentTimeMillis()
+            if (!shouldReprobeGeoIp(geoIpProbed.get(), geoIpAvailable.get(), geoIpLastProbeMs, now)) {
+                return geoIpAvailable.get()
+            }
+            val reProbe = geoIpProbed.get()
             val v4 = runCatching { control.getInfo("ip-to-country/ipv4-available") }
+                .onFailure { err ->
+                    Timber.d(err, "GeoIP probe failed — will re-probe")
+                }
                 .getOrDefault("0")
                 .trim()
             val ok = v4 == "1"
             geoIpAvailable.set(ok)
             geoIpProbed.set(true)
+            geoIpLastProbeMs = now
             if (!ok) {
-                Timber.d("GeoIP unavailable (ip-to-country/ipv4-available=%s)", v4)
+                Timber.d(
+                    "GeoIP unavailable (ip-to-country/ipv4-available=%s)%s",
+                    v4,
+                    if (reProbe) " — will re-probe" else "",
+                )
             }
             return ok
         }
     }
 
     private fun lookupRelayIp(fingerprint: String): String? {
-        if (!nsIdUnsupported.get()) {
+        // Audit #18: ns/id suppression is time-boxed, not a latch.
+        if (System.currentTimeMillis() >= nsIdSuppressedUntilMs) {
             val fromNs = runCatching { lookupRelayIpFromNs(fingerprint) }
                 .onFailure { err ->
                     val msg = err.message.orEmpty()
                     if ("552" in msg && "Unrecognized" in msg) {
-                        if (nsIdUnsupported.compareAndSet(false, true)) {
-                            Timber.d("GETINFO ns/id unsupported — using consensus file fallback")
+                        val now = System.currentTimeMillis()
+                        if (now >= nsIdSuppressedUntilMs) {
+                            Timber.d("GETINFO ns/id 552 — suppressing ns probes briefly, consensus fallback")
                         }
+                        nsIdSuppressedUntilMs = now + NS_ID_SUPPRESS_MS
                     } else {
                         Timber.v("GETINFO ns/id miss for %s (%s)", fingerprint.take(8), msg)
                     }
                 }
                 .getOrNull()
-            if (!fromNs.isNullOrBlank()) return fromNs
+            if (!fromNs.isNullOrBlank()) {
+                nsIdSuppressedUntilMs = 0L
+                return fromNs
+            }
         }
         return lookupRelayIpFromConsensusFile(fingerprint)
     }
@@ -218,6 +286,29 @@ class RelayCountryLookup(
     companion object {
         /** Sentinel for “probed, country unknown” — ConcurrentHashMap rejects null values. */
         private const val UNKNOWN_CC = ""
+
+        /** Audit #18 retry bounds: transient failures must not latch forever. */
+        internal const val UNKNOWN_CC_TTL_MS = 300_000L
+        internal const val GEOIP_REPROBE_MS = 60_000L
+        internal const val NS_ID_SUPPRESS_MS = 300_000L
+
+        /** True when an unknown-country sentinel is absent or expired. */
+        internal fun shouldRetryUnknown(sinceMs: Long?, nowMs: Long): Boolean =
+            sinceMs == null || nowMs - sinceMs >= UNKNOWN_CC_TTL_MS
+
+        /**
+         * True when the GeoIP availability probe should (re)run: never
+         * probed, or last probe was negative and the interval elapsed.
+         * A positive probe never re-runs (audit #18).
+         */
+        internal fun shouldReprobeGeoIp(
+            probed: Boolean,
+            available: Boolean,
+            lastProbeMs: Long,
+            nowMs: Long,
+        ): Boolean =
+            !probed || (!available && nowMs - lastProbeMs >= GEOIP_REPROBE_MS)
+
         private const val MAX_FP_CACHE = 4096
         private const val CONSENSUS_RELOAD_MIN_MS = 30_000L
         private val CONSENSUS_CANDIDATES = listOf(

@@ -41,6 +41,36 @@ class RelayCountryLookupTest {
         assertNull(hops[0].countryCode)
     }
 
+    /** Audit #18: transient failures retry on bounds, never latch forever. */
+    @Test
+    fun retryBounds_transientFailuresExpire() {
+        val t0 = 1_000_000L
+        // Unknown-country sentinel: absent -> retry; fresh -> honor; expired -> retry.
+        assertTrue(RelayCountryLookup.shouldRetryUnknown(null, t0))
+        assertTrue(!RelayCountryLookup.shouldRetryUnknown(t0, t0 + 1_000))
+        assertTrue(
+            RelayCountryLookup.shouldRetryUnknown(
+                t0, t0 + RelayCountryLookup.UNKNOWN_CC_TTL_MS,
+            ),
+        )
+        assertTrue(
+            !RelayCountryLookup.shouldRetryUnknown(
+                t0, t0 + RelayCountryLookup.UNKNOWN_CC_TTL_MS - 1,
+            ),
+        )
+        // GeoIP probe: unprobed -> probe; negative+fresh -> hold; negative+stale -> re-probe.
+        assertTrue(RelayCountryLookup.shouldReprobeGeoIp(false, false, 0L, t0))
+        assertTrue(!RelayCountryLookup.shouldReprobeGeoIp(true, false, t0, t0 + 1_000))
+        assertTrue(
+            RelayCountryLookup.shouldReprobeGeoIp(
+                true, false, t0, t0 + RelayCountryLookup.GEOIP_REPROBE_MS,
+            ),
+        )
+        // Positive probe latches forever (loaded GeoIP stays loaded).
+        assertTrue(!RelayCountryLookup.shouldReprobeGeoIp(true, true, t0, t0 + 86_400_000))
+        assertTrue(!RelayCountryLookup.shouldReprobeGeoIp(true, true, 0L, t0))
+    }
+
     @Test
     fun fingerprintToIdentityB64_matchesTorDirSpec() {
         // 20 zero bytes → AAAAAAAAAAAAAAAAAAAAAAAAAAA= → strip =
