@@ -53,6 +53,9 @@ android {
         unitTests.isIncludeAndroidResources = true
     }
 
+    // (assets/bin exclusion lives below, on the merge-assets tasks —
+    // AGP 9 source directory sets expose no exclude patterns.)
+
     packaging {
         jniLibs {
             useLegacyPackaging = true
@@ -62,6 +65,21 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
             excludes += "META-INF/versions/9/OSGI-INF/MANIFEST.MF"
+        }
+    }
+}
+
+// Torrc audit #12: assets/bin/** holds only gitignored, stale local native
+// binaries (old tor/dnscrypt-proxy copies; live binaries are jniLibs
+// libtor.so / libdnscrypt-proxy.so via nativeLibraryDir — no code reads
+// assets/bin). AGP 9 source directory sets expose no exclude patterns and
+// packaging.resources.excludes does not filter assets, so strip bin/ from
+// the merged-assets output before APK packaging. CI also asserts absence.
+tasks.withType<com.android.build.gradle.tasks.MergeSourceSetFolders>().configureEach {
+    doLast {
+        val binDir = outputDir.get().dir("bin").asFile
+        if (binDir.exists()) {
+            binDir.deleteRecursively()
         }
     }
 }

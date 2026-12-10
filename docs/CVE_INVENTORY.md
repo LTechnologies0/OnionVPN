@@ -3,15 +3,15 @@
 Track known public CVEs against OnionVPN’s networked components.
 Status values: **Mitigated** (pin includes fix), **N/A** (not reachable in this app), **Watch** (awaiting upstream tag / rebuild), **Open** (action needed).
 
-Last reviewed: 2026-08-16.
+Last reviewed: 2026-12-10.
 
 ## Tor (`libtor.so`)
 
 | Pin | Value |
 |-----|--------|
-| Release tag | `tor-0.4.9.11-dev+staticz-20260808b` ([`gradle/native-versions.properties`](../gradle/native-versions.properties)) |
-| Upstream | `tor-0.4.9.11` (`tpo/core/tor`) |
-| Build branch | Gedsh `prod-0.4.9` (includes 0.4.9.11 + TROVE-2026-025/026 / #41297) |
+| Release tag | `tor-0.4.9.13-dev+staticz-20260929` ([`gradle/native-versions.properties`](../gradle/native-versions.properties)) |
+| Upstream | `tor-0.4.9.13` (`tpo/core/tor`) |
+| Build branch | Gedsh `prod-0.4.9` (0.4.9.13; includes 0.4.9.11 + TROVE-2026-025/026 / #41297) |
 
 | CVE / TROVE | Topic | Status |
 |-------------|--------|--------|

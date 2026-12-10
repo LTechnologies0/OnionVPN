@@ -117,6 +117,14 @@ jobs:
           chmod +x scripts/verify-memtag-manifest.sh
           ./scripts/verify-memtag-manifest.sh
 
+      - name: No stale assets/bin binaries in APK (torrc audit #12)
+        run: |
+          if unzip -l app/build/outputs/apk/debug/*.apk | grep -q "assets/bin/"; then
+            echo "::error::Stale assets/bin/* binaries present in APK (see app/build.gradle.kts exclusion)"
+            unzip -l app/build/outputs/apk/debug/*.apk | grep "assets/bin/"
+            exit 1
+          fi
+
       - name: Upload debug APK artifact
         uses: actions/upload-artifact@v7
         with:
