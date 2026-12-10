@@ -268,7 +268,7 @@ Generated from source enumeration — do not invent IDs without evidence paths.
 | AL-259 | mapped-DNSCrypt | `blocked_names` | block captive portal hosts | AntiLeakMappedTest | Pass |
 | AL-260 | mapped-OnionVPN | `HevSocks5TunForwarder useMapDns=false` | FakeDNS disabled | AntiLeakMappedTest | Pass |
 | AL-261 | mapped-OnionVPN | `divertDns=true` | divert UDP/53 always | AntiLeakMappedTest | Pass |
-| AL-262 | mapped-OnionVPN | `TcpFlowUidIndex.peek` | UID peek non-consuming | AntiLeakMappedTest | Pass |
+| AL-262 | mapped-OnionVPN | `TcpFlowUidIndex.take/takeHost` | UID stamps consumed FIFO oldest-first, 2s TTL (no newest-peek cross-app attribution) | AntiLeakMappedTest | Pass |
 | AL-263 | mapped-OnionVPN | `TunDnsMux.handleDnsQuery` | DNS response ID match | AntiLeakMappedTest | Pass |
 | AL-264 | mapped-OnionVPN | `TorProcessManager.downloadGeoIp` | GeoIP never NO_PROXY | AntiLeakMappedTest | Pass |
 | AL-265 | mapped-OnionVPN | `Socks5Client` | protect fail-closed off-loopback | AntiLeakMappedTest | Pass |

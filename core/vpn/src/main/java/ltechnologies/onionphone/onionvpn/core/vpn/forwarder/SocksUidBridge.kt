@@ -401,15 +401,16 @@ class SocksUidBridge(
     }
 
     private fun resolveUidForConnect(host: String, port: Int): Int {
-        // Peek (non-consuming): parallel streams to the same dest must not steal the stamp.
-        // Peer UID gate above blocks foreign processes from using a stolen stamp.
-        TcpFlowUidIndex.peekHost(host, port)?.uid?.let { uid ->
+        // Consume FIFO: each TUN SYN stamp is handed to exactly one CONNECT,
+        // oldest first (hev dials in SYN order). The old non-consuming
+        // newest-peek attributed parallel CONNECTs to the same (latest) app.
+        TcpFlowUidIndex.takeHost(host, port)?.uid?.let { uid ->
             if (ConnectionOwnerResolver.isValidUid(uid)) return uid
         }
         // Retry: SYN stamp may race hev's SOCKS open (async owner-uid resolve).
         repeat(UID_RETRY) {
             LockSupport.parkNanos(UID_PARK_NS)
-            TcpFlowUidIndex.peekHost(host, port)?.uid?.let { uid ->
+            TcpFlowUidIndex.takeHost(host, port)?.uid?.let { uid ->
                 if (ConnectionOwnerResolver.isValidUid(uid)) return uid
             }
         }

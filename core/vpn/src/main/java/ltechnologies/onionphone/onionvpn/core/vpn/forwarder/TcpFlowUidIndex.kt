@@ -9,6 +9,15 @@ import ltechnologies.onionphone.onionvpn.core.vpn.firewall.IpPacketInfo
  * Maps TUN TCP flows (esp. SYN) → app UID so [SocksUidBridge] can IsolateSOCKSAuth
  * after hev opens SOCKS CONNECT by destination only.
  *
+ * Stamps are consumed FIFO (oldest first) by [take]/[takeHost]: hev opens
+ * CONNECTs in the order it saw the TUN SYNs, so the oldest unconsumed stamp
+ * for a destination belongs to the flow whose CONNECT is being handled.
+ * (The previous newest-wins peek attributed every parallel CONNECT to the
+ * most recent SYN — cross-app circuit merging when two apps hit the same
+ * IP:port concurrently.) TTL is short (2s): a SYN→CONNECT gap beyond that
+ * means the stamp's flow never connected, and a later stranger must not
+ * inherit its UID.
+ *
  * Supports IPv4 (int key) and IPv6 (host|port key).
  */
 object TcpFlowUidIndex {
@@ -32,14 +41,20 @@ object TcpFlowUidIndex {
         byDestV6.clear()
     }
 
-    fun note(info: IpPacketInfo, uid: Int) {
+    fun note(info: IpPacketInfo, uid: Int, atMs: Long = System.currentTimeMillis()) {
         if (!info.isTcp || uid < 0) return
         if (info.isIpv6) {
-            noteV6(info.dstIp, info.dstPort, uid, info.srcPort)
+            noteV6(info.dstIp, info.dstPort, uid, info.srcPort, atMs)
             return
         }
         val key = destKey(info.dstIpInt, info.dstPort)
         val q = byDest.getOrPut(key) { ConcurrentLinkedDeque() }
+        // SYN retransmits (same flow, same owner) must not enqueue duplicate
+        // stamps — a duplicate would be consumed by a later flow's CONNECT.
+        if (q.any { it.srcIp == info.srcIpInt && it.srcPort == info.srcPort && it.uid == uid &&
+                atMs - it.atMs <= ENTRY_TTL_MS }) {
+            return
+        }
         q.addLast(
             Entry(
                 srcIp = info.srcIpInt,
@@ -47,6 +62,7 @@ object TcpFlowUidIndex {
                 dstIp = info.dstIpInt,
                 dstPort = info.dstPort,
                 uid = uid,
+                atMs = atMs,
             ),
         )
         notes.incrementAndGet()
@@ -54,56 +70,17 @@ object TcpFlowUidIndex {
         if (byDest.size > MAX_DEST_KEYS) evictOldestKeys()
     }
 
-    fun hasRecent(dstIp: Int, dstPort: Int, maxAgeMs: Long = ENTRY_TTL_MS): Boolean {
-        val q = byDest[destKey(dstIp, dstPort)] ?: return false
-        val now = System.currentTimeMillis()
-        return q.any { now - it.atMs <= maxAgeMs }
-    }
-
-    fun hasRecentHost(host: String, dstPort: Int, maxAgeMs: Long = ENTRY_TTL_MS): Boolean {
-        parseIpv4(host)?.let { return hasRecent(it, dstPort, maxAgeMs) }
-        if (host.indexOf(':') < 0) return false
-        val q = byDestV6["$host|$dstPort"] ?: return false
-        val now = System.currentTimeMillis()
-        return q.any { now - it.atMs <= maxAgeMs }
-    }
-
     /**
-     * Newest non-expired flow for this destination (hev CONNECT target).
-     * Does not consume — parallel CONNECTs share the UID stamp.
+     * Consume the OLDEST non-expired stamp for this destination (FIFO —
+     * matches hev's SYN→CONNECT order). Each stamp is handed out once.
      */
-    fun peek(dstIp: Int, dstPort: Int): Entry? {
+    fun take(dstIp: Int, dstPort: Int): Entry? {
         val key = destKey(dstIp, dstPort)
         val q = byDest[key] ?: run {
             misses.incrementAndGet()
             return null
         }
-        return peekNewest(q, key, byDest)
-    }
-
-    /** @deprecated Prefer [peek]. */
-    fun take(dstIp: Int, dstPort: Int): Entry? {
-        val q = byDest[destKey(dstIp, dstPort)] ?: run {
-            misses.incrementAndGet()
-            return null
-        }
-        val now = System.currentTimeMillis()
-        while (true) {
-            val e = q.pollLast() ?: break
-            if (now - e.atMs <= ENTRY_TTL_MS) {
-                takes.incrementAndGet()
-                if (q.isEmpty()) byDest.remove(destKey(dstIp, dstPort), q)
-                return e
-            }
-        }
-        byDest.remove(destKey(dstIp, dstPort), q)
-        misses.incrementAndGet()
-        return null
-    }
-
-    fun peekIpv4Host(host: String, dstPort: Int): Entry? {
-        val ip = parseIpv4(host) ?: return null
-        return peek(ip, dstPort)
+        return takeOldest(q, key, byDest)
     }
 
     fun takeIpv4Host(host: String, dstPort: Int): Entry? {
@@ -111,10 +88,10 @@ object TcpFlowUidIndex {
         return take(ip, dstPort)
     }
 
-    /** Peek by dotted IPv4 or literal IPv6 host (hev CONNECT target). */
-    fun peekHost(host: String, dstPort: Int): Entry? {
-        parseIpv4(host)?.let { return peek(it, dstPort) }
-        if (host.indexOf(':') >= 0) return peekV6(host, dstPort)
+    /** Consume by dotted IPv4 or literal IPv6 host (hev CONNECT target). */
+    fun takeHost(host: String, dstPort: Int): Entry? {
+        parseIpv4(host)?.let { return take(it, dstPort) }
+        if (host.indexOf(':') >= 0) return takeV6(host, dstPort)
         return null
     }
 
@@ -122,9 +99,12 @@ object TcpFlowUidIndex {
         "notes=${notes.get()} takes=${takes.get()} misses=${misses.get()} " +
             "keys=${byDest.size} v6keys=${byDestV6.size}"
 
-    private fun noteV6(dstHost: String, dstPort: Int, uid: Int, srcPort: Int) {
+    private fun noteV6(dstHost: String, dstPort: Int, uid: Int, srcPort: Int, atMs: Long) {
         val key = "$dstHost|$dstPort"
         val q = byDestV6.getOrPut(key) { ConcurrentLinkedDeque() }
+        if (q.any { it.srcPort == srcPort && it.uid == uid && atMs - it.atMs <= ENTRY_TTL_MS }) {
+            return
+        }
         q.addLast(
             Entry(
                 srcIp = 0,
@@ -132,6 +112,7 @@ object TcpFlowUidIndex {
                 dstIp = 0,
                 dstPort = dstPort,
                 uid = uid,
+                atMs = atMs,
             ),
         )
         notes.incrementAndGet()
@@ -139,29 +120,29 @@ object TcpFlowUidIndex {
         if (byDestV6.size > MAX_DEST_KEYS) evictOldestV6()
     }
 
-    private fun peekV6(host: String, dstPort: Int): Entry? {
+    private fun takeV6(host: String, dstPort: Int): Entry? {
         val key = "$host|$dstPort"
         val q = byDestV6[key] ?: run {
             misses.incrementAndGet()
             return null
         }
-        return peekNewest(q, key, byDestV6)
+        return takeOldest(q, key, byDestV6)
     }
 
-    private fun <K> peekNewest(
+    private fun <K> takeOldest(
         q: ConcurrentLinkedDeque<Entry>,
         key: K,
         map: ConcurrentHashMap<K, ConcurrentLinkedDeque<Entry>>,
     ): Entry? {
         val now = System.currentTimeMillis()
         while (true) {
-            val e = q.peekLast() ?: break
+            val e = q.pollFirst() ?: break
             if (now - e.atMs <= ENTRY_TTL_MS) {
                 takes.incrementAndGet()
-                // Do not mutate deque on peek (pollLast+addLast races concurrent peekers).
+                if (q.isEmpty()) map.remove(key, q)
                 return e
             }
-            q.pollLast()
+            // Expired head — drop and inspect the next-oldest stamp.
         }
         if (q.isEmpty()) map.remove(key, q)
         misses.incrementAndGet()
@@ -221,7 +202,10 @@ object TcpFlowUidIndex {
         return ip
     }
 
-    private const val ENTRY_TTL_MS = 30_000L
+    // SYN→hev CONNECT normally lands in <200ms (bridge retries ~120ms for the
+    // async UID stamp). 2s leaves headroom for stalls while ensuring a stamp
+    // whose flow never connected cannot be inherited by a later stranger.
+    private const val ENTRY_TTL_MS = 2_000L
     private const val MAX_PER_DEST = 16
     private const val MAX_DEST_KEYS = 4_096
 }

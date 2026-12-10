@@ -439,24 +439,22 @@ class TunDnsMux(
         return TunnelEndpoints.isAutomapVirtual(info.dstIp)
     }
 
-    /** Stamp SYN (and first-seen dest) so SocksUidBridge can IsolateSOCKSAuth after hev CONNECT. */
+    /**
+     * Stamp SYN → UID so SocksUidBridge can IsolateSOCKSAuth after hev CONNECT.
+     * SYN-only: stamps are consumed 1:1 by CONNECTs (FIFO), so stamping data
+     * packets of established flows would leave phantom stamps a later
+     * stranger's CONNECT could inherit. hev only CONNECTs on SYN anyway.
+     */
     private fun stampTcpUid(buf: ByteArray, n: Int) {
         val info = IpPacketParser.parse(buf, n) ?: return
-        if (!info.isTcp) return
-        val recent = if (info.isIpv6) {
-            TcpFlowUidIndex.hasRecentHost(info.dstIp, info.dstPort)
-        } else {
-            TcpFlowUidIndex.hasRecent(info.dstIpInt, info.dstPort)
-        }
-        // Always re-stamp SYNs (owner UID may have been missed on the first race).
-        if (!info.isTcpSyn && recent) return
+        if (!info.isTcp || !info.isTcpSyn) return
         val uid = ownerResolver.resolveUid(info)
         if (ConnectionOwnerResolver.isValidUid(uid)) {
             TcpFlowUidIndex.note(info, uid)
             return
         }
         // Kernel often lacks the socket on the first TUN SYN — retry off the reader thread.
-        if (!info.isTcpSyn || !running.get()) return
+        if (!running.get()) return
         try {
             dnsExecutor.execute {
                 if (!running.get()) return@execute
@@ -466,7 +464,8 @@ class TunDnsMux(
                 }
             }
         } catch (_: RejectedExecutionException) {
-            // Pool saturated — SocksUidBridge still waits / uses last-uid fallback.
+            // Pool saturated — the bridge's ~120ms retry window still waits
+            // for a late stamp; otherwise the CONNECT is refused fail-closed.
         }
     }
 
