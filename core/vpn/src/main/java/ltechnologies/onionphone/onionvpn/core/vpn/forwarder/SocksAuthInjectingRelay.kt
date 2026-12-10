@@ -2,11 +2,16 @@ package ltechnologies.onionphone.onionvpn.core.vpn.forwarder
 
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.EOFException
 import java.io.IOException
+import java.net.ConnectException
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NoRouteToHostException
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
@@ -40,6 +45,13 @@ class SocksAuthInjectingRelay(
     private val handshakeTimeoutMs: Int = HANDSHAKE_TIMEOUT_MS,
 ) {
     enum class Method { NO_AUTH, USER_PASS }
+
+    /**
+     * Downstream request carrying a wire REP code (RFC 1928): bad VER → 0x01,
+     * policy refusal → 0x02, unsupported CMD (BIND/UDP) → 0x07, bad ATYP → 0x08.
+     * Thrown only after DST is drained, so the REP reply goes out framed.
+     */
+    class RequestRejected(val rep: Int, message: String) : IOException(message)
 
     private val upstreamPort = java.util.concurrent.atomic.AtomicInteger(upstreamPort)
     private val running = AtomicBoolean(false)
@@ -127,26 +139,57 @@ class SocksAuthInjectingRelay(
             val clientIn = DataInputStream(client.getInputStream())
             val clientOut = DataOutputStream(client.getOutputStream())
 
-            when (negotiateMethod(clientIn, clientOut)) {
-                Method.USER_PASS -> {
-                    acceptUsernamePassword(clientIn, clientOut, username, password)
-                    // Auth probe closes after USER/PASS — wait briefly for CONNECT.
-                    client.soTimeout = POST_AUTH_CONNECT_WAIT_MS
-                    val destOrNull = try {
-                        readConnectRequest(clientIn)
-                    } catch (_: IOException) {
-                        null
+            try {
+                when (negotiateMethod(clientIn, clientOut)) {
+                    Method.USER_PASS -> {
+                        acceptUsernamePassword(clientIn, clientOut, username, password)
+                        // Auth probe closes after USER/PASS (EOF) or idles
+                        // (timeout) — only those two classify as a probe.
+                        // Protocol errors (RequestRejected) propagate to the
+                        // REP reply below instead of being logged "probe ok".
+                        client.soTimeout = POST_AUTH_CONNECT_WAIT_MS
+                        val destOrNull = try {
+                            readConnectRequest(clientIn)
+                        } catch (_: SocketTimeoutException) {
+                            null
+                        } catch (_: EOFException) {
+                            null
+                        }
+                        if (destOrNull == null) {
+                            Timber.d("SocksAuthInjectingRelay[$label] auth probe ok (no CONNECT)")
+                            return
+                        }
+                        client.soTimeout = handshakeTimeoutMs
+                        serveRequest(client, clientOut, destOrNull, pipe)
                     }
-                    if (destOrNull == null) {
-                        Timber.d("SocksAuthInjectingRelay[$label] auth probe ok (no CONNECT)")
-                        return
+                    Method.NO_AUTH -> {
+                        val dest = readConnectRequest(clientIn)
+                        serveRequest(client, clientOut, dest, pipe)
                     }
-                    client.soTimeout = handshakeTimeoutMs
-                    serveRequest(client, clientOut, destOrNull, pipe)
                 }
-                Method.NO_AUTH -> {
-                    val dest = readConnectRequest(clientIn)
-                    serveRequest(client, clientOut, dest, pipe)
+            } catch (rejected: RequestRejected) {
+                Timber.d(
+                    "SocksAuthInjectingRelay[%s] request rejected rep=0x%02x: %s",
+                    label,
+                    rejected.rep,
+                    rejected.message,
+                )
+                runCatching {
+                    clientOut.write(
+                        byteArrayOf(
+                            0x05,
+                            rejected.rep.toByte(),
+                            0x00,
+                            0x01,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                            0,
+                        ),
+                    )
+                    clientOut.flush()
                 }
             }
         } catch (error: Exception) {
@@ -189,7 +232,20 @@ class SocksAuthInjectingRelay(
         } catch (e: Exception) {
             Timber.d("SocksAuthInjectingRelay[$label] RESOLVE $hostname failed: ${e.message}")
             runCatching {
-                clientOut.write(byteArrayOf(0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                clientOut.write(
+                    byteArrayOf(
+                        0x05,
+                        upstreamRep(e).toByte(),
+                        0x00,
+                        0x01,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                    ),
+                )
                 clientOut.flush()
             }
             return
@@ -222,8 +278,13 @@ class SocksAuthInjectingRelay(
                     handshakeTimeoutMs = handshakeTimeoutMs,
                 ).connect(dest.host, dest.port)
             } catch (upstreamError: Exception) {
-                clientOut.write(byteArrayOf(0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
-                clientOut.flush()
+                // Map failure kind → REP instead of blanket 0x05: OpenVPN's
+                // reconnect logic keys off socks-error semantics.
+                val rep = upstreamRep(upstreamError)
+                runCatching {
+                    clientOut.write(byteArrayOf(0x05, rep.toByte(), 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                    clientOut.flush()
+                }
                 throw upstreamError
             }
             upstream = up
@@ -241,6 +302,27 @@ class SocksAuthInjectingRelay(
         } finally {
             runCatching { upstream?.close() }
         }
+    }
+
+    /**
+     * Map an upstream failure to an RFC 1928 REP code by walking the cause
+     * chain (Socks5Client wraps timeouts as IOException(cause=SocketTimeout)):
+     * timeout → 0x06, refused → 0x05, no-route → 0x03, unknown host → 0x04,
+     * anything else (incl. upstream auth rejection) → 0x01 general failure.
+     */
+    private fun upstreamRep(error: Throwable): Int {
+        var cur: Throwable? = error
+        while (cur != null) {
+            when (cur) {
+                is SocketTimeoutException -> return 0x06
+                is ConnectException -> return 0x05
+                is NoRouteToHostException -> return 0x03
+                is UnknownHostException -> return 0x04
+                else -> Unit
+            }
+            cur = cur.cause
+        }
+        return 0x01
     }
 
     private fun copy(from: Socket, to: Socket) {
@@ -365,12 +447,13 @@ class SocksAuthInjectingRelay(
             // Drain DST.ADDR + DST.PORT per ATYP BEFORE validating VER/CMD:
             // the stream stays well-framed for a REP reply, and Tor RESOLVE
             // (CMD=0xF0, port 0) parses instead of dying at the cmd check.
+            // Unknown ATYP cannot be drained (no length) — reject 0x08.
             val host = when (atyp) {
                 0x01 -> {
                     val raw = ByteArray(4)
                     input.readFully(raw)
                     InetAddress.getByAddress(raw).hostAddress
-                        ?: throw IOException("SOCKS IPv4 parse failed")
+                        ?: throw RequestRejected(0x08, "SOCKS IPv4 parse failed")
                 }
                 0x03 -> {
                     val n = input.readUnsignedByte()
@@ -382,20 +465,20 @@ class SocksAuthInjectingRelay(
                     val raw = ByteArray(16)
                     input.readFully(raw)
                     InetAddress.getByAddress(raw).hostAddress
-                        ?: throw IOException("SOCKS IPv6 parse failed")
+                        ?: throw RequestRejected(0x08, "SOCKS IPv6 parse failed")
                 }
-                else -> throw IOException("SOCKS bad atyp=$atyp")
+                else -> throw RequestRejected(0x08, "SOCKS bad atyp=$atyp")
             }
             val port = input.readUnsignedShort()
             if (reqVer != 0x05) {
-                throw IOException("SOCKS unsupported request ver=$reqVer cmd=$cmd")
+                throw RequestRejected(0x01, "SOCKS unsupported request ver=$reqVer cmd=$cmd")
             }
             return when (cmd) {
                 0x01 -> {
                     if (!TorNetPolicy.isValidSocksDestination(host) ||
                         !TorNetPolicy.isValidPort(port)
                     ) {
-                        throw IOException("SOCKS invalid destination $host:$port")
+                        throw RequestRejected(0x02, "SOCKS invalid destination $host:$port")
                     }
                     Dest(host, port, cmd)
                 }
@@ -403,11 +486,14 @@ class SocksAuthInjectingRelay(
                     // Tor extension: hostname → IP. Port is 0 on the wire;
                     // only meaningful for ATYP_DOMAINNAME destinations.
                     if (atyp != 0x03 || !TorNetPolicy.isValidSocksDestination(host)) {
-                        throw IOException("SOCKS RESOLVE requires hostname destination")
+                        throw RequestRejected(0x02, "SOCKS RESOLVE requires hostname destination")
                     }
                     Dest(host, 0, cmd)
                 }
-                else -> throw IOException("SOCKS unsupported request ver=$reqVer cmd=$cmd")
+                else -> throw RequestRejected(
+                    0x07,
+                    "SOCKS unsupported request ver=$reqVer cmd=$cmd",
+                )
             }
         }
 

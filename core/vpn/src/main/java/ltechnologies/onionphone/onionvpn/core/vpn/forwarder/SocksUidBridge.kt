@@ -508,7 +508,12 @@ class SocksUidBridge(
             }
         }
         val port = input.readUnsignedShort()
-        if (reqVer != 0x05 || cmd != 0x01) {
+        if (reqVer != 0x05) {
+            // Bad version is a general server failure (0x01), not command-not-supported.
+            runCatching { reply(output, 0x01) }
+            return null
+        }
+        if (cmd != 0x01) {
             runCatching { reply(output, 0x07) }
             return null
         }
