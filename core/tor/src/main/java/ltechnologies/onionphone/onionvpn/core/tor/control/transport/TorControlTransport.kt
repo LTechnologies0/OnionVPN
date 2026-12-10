@@ -215,7 +215,13 @@ internal class TorControlTransport(
             val assembler = AsyncReplyAssembler()
             try {
                 while (running.get() && generation.get() == gen) {
-                    val line = localReader.readLine() ?: break
+                    // Audit #19: bounded line read — BufferedReader.readLine()
+                    // accumulated without limit, so one unterminated line
+                    // from a wedged/buggy peer could OOM the app (the
+                    // 8192-line reply cap never engaged: it counts lines,
+                    // not bytes). Overflow throws -> reader teardown below
+                    // (framing is unknowable past an overlong line).
+                    val line = readLineBounded(localReader, MAX_CONTROL_LINE_CHARS) ?: break
                     // Async demux (control audits #1/#5): a `650`-prefixed
                     // line INSIDE a sync `250+…` data block is body data
                     // (circuit/stream ID 650), never an async reply — the
@@ -328,6 +334,42 @@ internal class TorControlTransport(
     companion object {
         /** Cap multiline GETINFO bodies so a hostile/buggy Tor cannot OOM the app. */
         private const val MAX_REPLY_LINES = 8_192
+
+        /**
+         * Per-line length cap in chars (audit #19). The spec imposes no
+         * line limit, but every line this client consumes is orders of
+         * magnitude shorter (circuit-status lines ~1KB worst case); 256KiB
+         * leaves huge headroom while bounding single-line memory. The wire
+         * is strict US-ASCII (#6), so chars ≈ bytes.
+         */
+        internal const val MAX_CONTROL_LINE_CHARS = 256 * 1024
+
+        /**
+         * Bounded CRLF/LF line read (audit #19): mirrors
+         * [java.io.BufferedReader.readLine] termination (strips a trailing
+         * CR; partial line at EOF returned; null only at clean EOF) but
+         * throws [IOException] when the line exceeds [maxChars] instead of
+         * accumulating unboundedly.
+         */
+        internal fun readLineBounded(source: java.io.Reader, maxChars: Int): String? {
+            val sb = StringBuilder(minOf(maxChars, 8_192))
+            while (true) {
+                val c = source.read()
+                if (c < 0) {
+                    if (sb.isEmpty()) return null
+                    break
+                }
+                if (c == '\n'.code) break
+                sb.append(c.toChar())
+                if (sb.length > maxChars) {
+                    throw IOException("control line exceeded $maxChars chars")
+                }
+            }
+            if (sb.isNotEmpty() && sb[sb.lastIndex] == '\r') {
+                sb.setLength(sb.lastIndex)
+            }
+            return sb.toString()
+        }
 
         /** Bounded join for the old reader on teardown (audit #4). */
         private const val READER_JOIN_TIMEOUT_MS = 2_000L

@@ -1,8 +1,11 @@
 package ltechnologies.onionphone.onionvpn.core.tor.control.transport
 
+import java.io.IOException
+import java.io.StringReader
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -88,5 +91,33 @@ class TorControlTransportDemuxTest {
         // End-line text ("OK") joins as the final part; parsers kv-search, so
         // the filler token is inert.
         assertEquals(listOf("STATUS_CLIENT NOTICE NOTICE body text OK"), out)
+    }
+
+    /** Audit #19: bounded line reader mirrors readLine semantics + cap. */
+    @Test
+    fun readLineBounded_terminatorsAndEof() {
+        val r = StringReader("one\r\ntwo\nthree-no-newline")
+        assertEquals("one", TorControlTransport.readLineBounded(r, 64))
+        assertEquals("two", TorControlTransport.readLineBounded(r, 64))
+        // Partial line at EOF is returned (BufferedReader parity).
+        assertEquals("three-no-newline", TorControlTransport.readLineBounded(r, 64))
+        // Clean EOF -> null.
+        assertNull(TorControlTransport.readLineBounded(r, 64))
+        // Empty line is a line, not EOF.
+        val r2 = StringReader("\n")
+        assertEquals("", TorControlTransport.readLineBounded(r2, 64))
+        assertNull(TorControlTransport.readLineBounded(r2, 64))
+    }
+
+    /** Audit #19: overlong line fails instead of accumulating. */
+    @Test
+    fun readLineBounded_overflowThrows() {
+        val ok = StringReader("12345678\n")
+        assertEquals("12345678", TorControlTransport.readLineBounded(ok, 8))
+        val over = StringReader("123456789\n")
+        val err = assertThrows(IOException::class.java) {
+            TorControlTransport.readLineBounded(over, 8)
+        }
+        assertTrue(err.message.orEmpty().contains("exceeded"))
     }
 }
