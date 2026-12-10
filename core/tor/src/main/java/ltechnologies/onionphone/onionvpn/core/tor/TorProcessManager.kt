@@ -893,7 +893,13 @@ class TorProcessManager(
         if (!control.isConnected) {
             return@withContext Result.failure(IOException("control not connected"))
         }
-        val lines = TorBridgeConfig.parseLines(bridgeText)
+        // Torrc audit #3: bridge validation throws IllegalArgumentException;
+        // surface it as this API's Result.failure instead of propagating.
+        val lines = try {
+            TorBridgeConfig.parseLines(bridgeText)
+        } catch (e: IllegalArgumentException) {
+            return@withContext Result.failure(e)
+        }
         val prevConfigured = TorBridgeConfig.isConfigured(previousBridges)
         val nextConfigured = lines.isNotEmpty()
         val nextHasPt = lines.any { TorBridgeConfig.transportOf(it) != null }

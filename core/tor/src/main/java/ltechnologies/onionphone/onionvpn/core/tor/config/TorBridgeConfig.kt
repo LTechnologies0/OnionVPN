@@ -33,9 +33,144 @@ object TorBridgeConfig {
             .map { it.trim() }
             .filter { it.isNotEmpty() && !it.startsWith("#") }
             .map { normalizeBridgeLine(it) }
+            // Torrc audit #3: validate every normalized line at parse time.
+            // Malformed-but-whitelisted lines otherwise reached torrc and
+            // were silently ignored by Tor's bridge parser (UseBridges 1
+            // with zero usable bridges looks like a network outage), and
+            // torrc metacharacters (#, ", trailing \) corrupted following
+            // directives. Throws IllegalArgumentException (fail-closed).
+            .onEach { line ->
+                if (!line.startsWith("ClientTransportPlugin ", ignoreCase = true)) {
+                    validateBridgeLine(line)
+                }
+            }
             .toList()
 
-    fun isConfigured(bridgeText: String): Boolean = parseLines(bridgeText).isNotEmpty()
+    /**
+     * True only when at least one line will actually be emitted as a
+     * `Bridge` directive (torrc audit #3). A lone user-supplied
+     * `ClientTransportPlugin …` line used to count as configured,
+     * yielding `UseBridges 1` with no bridges at all.
+     */
+    fun isConfigured(bridgeText: String): Boolean =
+        parseLines(bridgeText).any { isEmittableBridgeLine(it) }
+
+    /** True when [line] (already normalized) is emitted as `Bridge …`. */
+    fun isEmittableBridgeLine(line: String): Boolean {
+        val first = stripBridgePrefix(line).substringBefore(' ').lowercase()
+        return first != "clienttransportplugin"
+    }
+
+    private val BRIDGE_PREFIX_RE = Regex("""(?i)^bridge\s+""")
+
+    /** Case-insensitive `Bridge ` prefix strip (torrc audit #3): the old
+     *  exact-case removePrefix pair misdetected `BRIDGE obfs4 …`. */
+    private fun stripBridgePrefix(line: String): String {
+        val t = line.trim()
+        val m = BRIDGE_PREFIX_RE.find(t) ?: return t
+        return t.substring(m.range.last + 1)
+    }
+
+    private val HOSTNAME_RE =
+        Regex("""^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$""")
+    private val KV_KEY_RE = Regex("""^[A-Za-z0-9][A-Za-z0-9_-]*$""")
+    private val BARE_TOKEN_RE = Regex("""^[A-Za-z0-9][A-Za-z0-9_.\-]*$""")
+
+    private fun bridgeError(why: String): Nothing =
+        throw IllegalArgumentException("invalid bridge line: $why")
+
+    /**
+     * Structural validation of one normalized bridge line (torrc audit #3).
+     * Grammar: `[transport] addr:port [fp/bare] [k=v|bare]*` (transport may
+     * be omitted for vanilla bridges). Rejects control chars, `#`, `"`,
+     * `\` anywhere (comment/quote/continuation hazards in torrc), missing/
+     * malformed addr:port, unknown transports, and malformed PT args.
+     * Error messages carry only the reason + transport name — never the
+     * line (it may contain cert= secrets) (errors must stay log-safe).
+     */
+    internal fun validateBridgeLine(line: String): Unit {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) bridgeError("empty line")
+        if (trimmed.length > MAX_BRIDGE_LINE_CHARS) bridgeError("line too long")
+        if (trimmed.endsWith("\\")) bridgeError("trailing backslash (torrc line continuation)")
+        if (trimmed.any { it.code < 0x20 || it.code == 0x7F || it == '#' || it == '"' || it == '\\' }) {
+            bridgeError("control/#\"\\ character")
+        }
+        val tokens = stripBridgePrefix(trimmed).split(Regex("""\s+""")).filter { it.isNotEmpty() }
+        if (tokens.isEmpty()) bridgeError("empty line")
+
+        val known = LYREBIRD_TRANSPORTS + "conjure"
+        var idx = 0
+        val first = tokens[0]
+        val firstIsAddr = isAddrPortToken(first)
+        if (!firstIsAddr) {
+            val transport = first.lowercase()
+            if (transport !in known) {
+                bridgeError("unsupported transport '$transport'")
+            }
+            idx = 1
+        }
+        if (idx >= tokens.size) bridgeError("missing address")
+        if (!isAddrPortToken(tokens[idx])) {
+            bridgeError("malformed address '${tokens[idx].take(24)}'")
+        }
+        idx++
+        while (idx < tokens.size) {
+            val tok = tokens[idx]
+            val eq = tok.indexOf('=')
+            if (eq >= 0) {
+                val key = tok.substring(0, eq)
+                val value = tok.substring(eq + 1)
+                if (!KV_KEY_RE.matches(key) || value.isEmpty()) {
+                    bridgeError("malformed argument for transport '${first.lowercase()}'")
+                }
+                // Value charset: printable ASCII minus torrc hazards
+                // (checked line-wide above): base64/url/ice lists pass.
+                if (value.any { it.code < 0x21 || it.code > 0x7E }) {
+                    bridgeError("malformed argument value")
+                }
+            } else if (!BARE_TOKEN_RE.matches(tok)) {
+                bridgeError("malformed token '${tok.take(24)}'")
+            }
+            idx++
+        }
+    }
+
+    /** `host:port` / `[v6]:port` with strict IP or hostname-label host. */
+    private fun isAddrPortToken(token: String): Boolean {
+        val host: String
+        val portStr: String
+        if (token.startsWith("[")) {
+            val close = token.indexOf(']')
+            if (close < 0 || close + 1 >= token.length || token[close + 1] != ':') return false
+            val inside = token.substring(1, close)
+            if (ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
+                    .parseIpv6LiteralBytes(inside) == null
+            ) {
+                return false
+            }
+            host = inside
+            portStr = token.substring(close + 2)
+        } else {
+            val colon = token.lastIndexOf(':')
+            if (colon <= 0) return false
+            host = token.substring(0, colon)
+            portStr = token.substring(colon + 1)
+            // Bare IPv6 (multiple colons) is not a valid torrc bridge addr.
+            if (host.contains(':')) return false
+            val isIpv4 = ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
+                .parseIpv4Literal(host) != null
+            // An all-numeric dotted token that is not a valid IPv4 literal
+            // is a malformed address, not a hostname to resolve (audit #3).
+            if (!isIpv4 && host.all { it.isDigit() || it == '.' }) return false
+            if (!isIpv4 && (host.length > 253 || !HOSTNAME_RE.matches(host))) return false
+        }
+        if (portStr.isEmpty() || !portStr.all { it.isDigit() }) return false
+        val port = portStr.toIntOrNull() ?: return false
+        return port in 1..65535
+    }
+
+    private const val MAX_BRIDGE_LINE_CHARS = 8_192
 
     /**
      * Lyrebird webtunnel defaults to `utls=hellorandomizednoalpn`. On Android that ClientHello
@@ -50,11 +185,9 @@ object TorBridgeConfig {
     fun normalizeBridgeLine(line: String): String {
         val trimmed = line.trim()
         if (trimmed.isEmpty() || trimmed.startsWith("#")) return trimmed
-        val hadBridgePrefix = trimmed.startsWith("Bridge ", ignoreCase = true)
-        val body = trimmed
-            .removePrefix("Bridge ")
-            .removePrefix("bridge ")
-            .trim()
+        val hadBridgePrefix = trimmed.startsWith("Bridge ", ignoreCase = true) ||
+            trimmed.startsWith("bridge ", ignoreCase = true)
+        val body = stripBridgePrefix(trimmed).trim()
         if (!body.startsWith("webtunnel", ignoreCase = true)) return trimmed
         if (!body.contains("url=", ignoreCase = true)) return trimmed
 
@@ -125,10 +258,7 @@ object TorBridgeConfig {
     }
 
     fun transportOf(line: String): String? {
-        val body = line
-            .removePrefix("Bridge ")
-            .removePrefix("bridge ")
-            .trim()
+        val body = stripBridgePrefix(line).trim()
         if (body.isEmpty()) return null
         if (body.startsWith("ClientTransportPlugin ", ignoreCase = true)) return null
         val first = body.substringBefore(' ')
@@ -220,17 +350,20 @@ object TorBridgeConfig {
         nativeLibraryDir: File?,
     ): String {
         val lines = parseLines(bridgeText)
-        if (lines.isEmpty()) return ""
+        // Torrc audit #3: a fragment with only (dropped) user
+        // ClientTransportPlugin lines must not emit UseBridges 1.
+        val bridges = lines.filter { isEmittableBridgeLine(it) }
+        if (bridges.isEmpty()) return ""
         return buildString {
             appendLine("UseBridges 1")
             if (nativeLibraryDir != null) {
                 clientTransportPluginLines(bridgeText, nativeLibraryDir).forEach { appendLine(it) }
             }
-            lines.forEach { line ->
-                when {
-                    line.startsWith("ClientTransportPlugin ", ignoreCase = true) -> Unit
-                    line.startsWith("Bridge ", ignoreCase = true) -> appendLine(line)
-                    else -> appendLine("Bridge $line")
+            bridges.forEach { line ->
+                if (line.startsWith("Bridge ", ignoreCase = true)) {
+                    appendLine(line)
+                } else {
+                    appendLine("Bridge $line")
                 }
             }
         }
