@@ -2,7 +2,6 @@ package ltechnologies.onionphone.onionvpn.core.vpn.forwarder
 
 import android.content.Context
 import android.os.Process
-import java.net.InetSocketAddress
 import java.net.Socket
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import ltechnologies.onionphone.onionvpn.core.model.TunnelRuntimePorts
@@ -144,25 +143,23 @@ class ArtiSocksRoleMux {
     }
 
     private fun isTrustedPeer(client: Socket): Boolean {
-        val peerAddr = (client.remoteSocketAddress as? InetSocketAddress)?.address
-        // Role mux binds loopback only — other UIDs cannot dial our 127.0.0.1 listeners.
-        // When getConnectionOwnerUid/proc miss (Waydroid), fail-open for loopback peers.
-        if (peerAddr?.isLoopbackAddress == true) {
-            val resolver = ownerResolver ?: return true
-            val peer = resolver.resolveAcceptedClientUid(client)
-            if (ConnectionOwnerResolver.isValidUid(peer)) {
-                return peer == ownUid
-            }
-            // Pre-Q: getConnectionOwnerUid often missing. API ≥ Q: fail-closed so a
-            // foreign UID cannot dial the OVPN NO-AUTH role port.
-            return android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q
+        // Fail closed everywhere: these role ports are the ONLY protection for
+        // the NO_AUTH OpenVPN shim (downstream) and the constant-token
+        // DNSCrypt/probe relays — a foreign local app must never be let
+        // through on a resolver miss. (Pre-Q now resolves via /proc/net/tcp;
+        // Q+ via getConnectionOwnerUid with proc fallback.)
+        val resolver = ownerResolver ?: run {
+            Timber.e("ArtiSocksRoleMux: no owner resolver — rejecting peer (fail-closed)")
+            return false
         }
-        val resolver = ownerResolver ?: return true
         val peer = resolver.resolveAcceptedClientUid(client)
-        if (!ConnectionOwnerResolver.isValidUid(peer)) {
-            // Pre-Q: getConnectionOwnerUid unavailable. API ≥ Q: fail-closed on miss.
-            return android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q
+        if (ConnectionOwnerResolver.isValidUid(peer)) {
+            return peer == ownUid
         }
-        return peer == ownUid
+        Timber.w(
+            "ArtiSocksRoleMux: unknown peer UID — rejecting (fail-closed), " +
+                "remote=${client.remoteSocketAddress}",
+        )
+        return false
     }
 }

@@ -65,32 +65,33 @@ class ConnectionOwnerResolver(context: Context) {
      * Uses the app's 5-tuple view: local=peer ephemeral, remote=listen port.
      */
     fun resolveAcceptedClientUid(client: Socket): Int {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            return Process.INVALID_UID
-        }
         val peer = client.remoteSocketAddress as? InetSocketAddress ?: return Process.INVALID_UID
         val local = client.localSocketAddress as? InetSocketAddress ?: return Process.INVALID_UID
-        repeat(PAC_UID_RETRY) { attempt ->
-            val uid = try {
-                @Suppress("NewApi")
-                connectivity.getConnectionOwnerUid(OsConstants.IPPROTO_TCP, peer, local)
-            } catch (error: SecurityException) {
-                Timber.w(error, "getConnectionOwnerUid denied for PAC client")
-                return Process.INVALID_UID
-            } catch (error: Exception) {
-                Timber.w(error, "getConnectionOwnerUid failed for PAC client")
-                Process.INVALID_UID
-            }
-            if (isValidUid(uid)) return uid
-            if (attempt < PAC_UID_RETRY - 1) {
-                try {
-                    Thread.sleep(PAC_UID_SLEEP_MS)
-                } catch (_: InterruptedException) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            repeat(PAC_UID_RETRY) { attempt ->
+                val uid = try {
+                    @Suppress("NewApi")
+                    connectivity.getConnectionOwnerUid(OsConstants.IPPROTO_TCP, peer, local)
+                } catch (error: SecurityException) {
+                    Timber.w(error, "getConnectionOwnerUid denied for PAC client")
                     return Process.INVALID_UID
+                } catch (error: Exception) {
+                    Timber.w(error, "getConnectionOwnerUid failed for PAC client")
+                    Process.INVALID_UID
+                }
+                if (isValidUid(uid)) return uid
+                if (attempt < PAC_UID_RETRY - 1) {
+                    try {
+                        Thread.sleep(PAC_UID_SLEEP_MS)
+                    } catch (_: InterruptedException) {
+                        return Process.INVALID_UID
+                    }
                 }
             }
         }
-        // Waydroid / OEM: same miss as TUN SYN — /proc/net/tcp{,6} from client 5-tuple.
+        // Waydroid / OEM / pre-Q: same miss as TUN SYN — /proc/net/tcp{,6} from
+        // client 5-tuple. (Pre-Q has no getConnectionOwnerUid at all, so the
+        // proc table is the only source — same fallback the TUN path uses.)
         val procUid = resolveAcceptedProcNet(peer, local)
         if (isValidUid(procUid)) return procUid
         return Process.INVALID_UID
