@@ -1537,15 +1537,37 @@ class TorProcessManager(
                         error("HTTP ${response.code} for $url")
                     }
                     val body = response.body ?: error("empty body")
-                    val tmp = File(configDirectory, "${dest.name}.part")
-                    tmp.outputStream().use { output -> body.byteStream().copyTo(output) }
-                    if (tmp.length() < minBytes) {
-                        tmp.delete()
-                        error("GeoIP download too small: ${tmp.length()}")
+                    if (body.contentLength() > MAX_GEOIP_BYTES) {
+                        error("GeoIP download too large (declared): ${body.contentLength()}")
                     }
-                    if (!tmp.renameTo(dest)) {
-                        tmp.copyTo(dest, overwrite = true)
-                        tmp.delete()
+                    val tmp = File(configDirectory, "${dest.name}.part")
+                    try {
+                        body.byteStream().use { input ->
+                            tmp.outputStream().use { output ->
+                                val buf = ByteArray(32 * 1024)
+                                var total = 0L
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    total += n
+                                    if (total > MAX_GEOIP_BYTES) {
+                                        error("GeoIP download exceeds cap: $total")
+                                    }
+                                    output.write(buf, 0, n)
+                                }
+                            }
+                        }
+                        if (tmp.length() < minBytes) {
+                            error("GeoIP download too small: ${tmp.length()}")
+                        }
+                        if (!tmp.renameTo(dest)) {
+                            tmp.copyTo(dest, overwrite = true)
+                            tmp.delete()
+                        }
+                    } catch (e: Exception) {
+                        // Never leave a partial .part behind on failure.
+                        runCatching { tmp.delete() }
+                        throw e
                     }
                 }
                 true
@@ -1604,6 +1626,9 @@ class TorProcessManager(
 
         /** Overall budget for the whole GeoIP seed step (both files × all mirrors). */
         private const val GEOIP_SEED_BUDGET_MS = 120_000L
+
+        /** Storage guard for streamed GeoIP files (legit files are a few MB at most). */
+        private const val MAX_GEOIP_BYTES = 32L * 1024 * 1024
 
         /**
          * SOCKS5h: unresolved host so Tor resolves the name (no local clearnet DNS).

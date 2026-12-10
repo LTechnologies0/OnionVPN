@@ -347,8 +347,31 @@ class DomainReputationRepository @Inject constructor(
                     throw IllegalStateException("HTTP ${it.code} for $url")
                 }
                 val body = it.body ?: throw IllegalStateException("empty body for $url")
-                body.byteStream().use { input ->
-                    dest.outputStream().use { output -> input.copyTo(output) }
+                if (body.contentLength() > MAX_BLOCKLIST_BYTES) {
+                    throw IllegalStateException("blocklist too large (declared) for $url")
+                }
+                try {
+                    body.byteStream().use { input ->
+                        dest.outputStream().use { output ->
+                            // Capped streaming copy: callTimeout bounds duration,
+                            // not bytes — a hostile/buggy feed could otherwise
+                            // fill storage (then be parsed into HashSets).
+                            val buf = ByteArray(32 * 1024)
+                            var total = 0L
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                total += n
+                                if (total > MAX_BLOCKLIST_BYTES) {
+                                    throw IllegalStateException("blocklist exceeds cap for $url")
+                                }
+                                output.write(buf, 0, n)
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    runCatching { dest.delete() }
+                    throw e
                 }
             }
         }
@@ -419,6 +442,8 @@ class DomainReputationRepository @Inject constructor(
         private const val PROBE_WAIT_ATTEMPTS = 30
         private const val PROBE_WAIT_DELAY_MS = 500L
         private const val MERGE_DEDUPE_MAX = 400_000
+        /** Storage guard for streamed blocklists (largest legit lists are a few MB). */
+        private const val MAX_BLOCKLIST_BYTES = 64L * 1024 * 1024
     }
 }
 
