@@ -18,7 +18,15 @@ internal class TunnelStabilityRecovery(
     private val scope: CoroutineScope,
     private val cooldownMs: Long = STABILITY_RECOVER_COOLDOWN_MS,
 ) {
-    private var lastHandledStabilityCode: String = ""
+    /**
+     * Last stabilitySeq this consumer acted on (audit #10). Edge-trigger
+     * is SEQUENCE change, not code equality: the old code-equality gate
+     * (with reset() never called) meant a repeat NOROUTE hours after a
+     * successful recovery could never re-trigger, while a signal
+     * cleared by ORCONN CONNECTED before the 2s poll tick was lost.
+     * -1 = nothing handled yet in this status session.
+     */
+    private var lastHandledStabilitySeq: Long = -1L
     private var lastStabilityRecoverMs: Long = 0L
 
     fun maybeApply(st: TorControlStatus) {
@@ -26,16 +34,39 @@ internal class TunnelStabilityRecovery(
         if (tor.engine == TorEngine.ARTI) return
         // DisableNetwork bounce / overlapping recover must not stack with NEWNYM.
         if (tor.isInMaintenance) return
+        // Status-session reset (disconnect writes a fresh TorControlStatus
+        // with seq=0): a decreased seq re-arms instead of aliasing an old
+        // handled value from the previous session.
+        if (st.stabilitySeq < lastHandledStabilitySeq) lastHandledStabilitySeq = -1L
+        // Already handled this exact signal — sticky fields must not
+        // re-fire every cooldown; a NEW signal (seq bump, even with the
+        // same code) falls through and re-triggers.
+        if (st.stabilitySeq == lastHandledStabilitySeq) return
         val actionName = st.lastStabilityAction
-        if (actionName.isBlank()) return
-        val action = runCatching { StabilityAction.valueOf(actionName) }.getOrNull() ?: return
-        if (action != StabilityAction.SOFT_RECOVER && action != StabilityAction.HARD_RECOVER) return
+        if (actionName.isBlank()) {
+            // Blank/cleared transition: consume the seq so bookkeeping
+            // stays aligned; nothing to act on.
+            lastHandledStabilitySeq = st.stabilitySeq
+            return
+        }
+        val action = runCatching { StabilityAction.valueOf(actionName) }.getOrNull()
+        if (action == null ||
+            (action != StabilityAction.SOFT_RECOVER && action != StabilityAction.HARD_RECOVER)
+        ) {
+            lastHandledStabilitySeq = st.stabilitySeq
+            return
+        }
         val code = st.lastStabilityCode
+        if (code.isBlank()) {
+            lastHandledStabilitySeq = st.stabilitySeq
+            return
+        }
         val now = System.currentTimeMillis()
-        // Edge-trigger only: sticky lastStabilityAction must not re-fire every cooldown.
-        if (code.isBlank() || code == lastHandledStabilityCode) return
+        // Cooldown refusal does NOT consume the seq: the next poll after
+        // the cooldown retries this same signal (previous behavior).
         if (now - lastStabilityRecoverMs < cooldownMs) return
-        lastHandledStabilityCode = code
+        lastHandledStabilitySeq = st.stabilitySeq
+        val handledSeq = st.stabilitySeq
         when (action) {
             StabilityAction.HARD_RECOVER -> {
                 OpTrace.warn("stability", "HARD_RECOVER code=$code")
@@ -43,8 +74,12 @@ internal class TunnelStabilityRecovery(
                 scope.launch {
                     if (tor.isInMaintenance) {
                         Timber.i("Stability HARD_RECOVER deferred — Tor maintenance")
-                        // Allow re-arm after maintenance (same code, fresh edge).
-                        lastHandledStabilityCode = ""
+                        // Allow re-arm after maintenance: forget the handled
+                        // seq so the next poll re-triggers on the snapshot —
+                        // unless a newer signal was handled meanwhile.
+                        if (lastHandledStabilitySeq == handledSeq) {
+                            lastHandledStabilitySeq = -1L
+                        }
                         return@launch
                     }
                     lastStabilityRecoverMs = System.currentTimeMillis()
@@ -68,7 +103,7 @@ internal class TunnelStabilityRecovery(
     }
 
     fun reset() {
-        lastHandledStabilityCode = ""
+        lastHandledStabilitySeq = -1L
         lastStabilityRecoverMs = 0L
     }
 

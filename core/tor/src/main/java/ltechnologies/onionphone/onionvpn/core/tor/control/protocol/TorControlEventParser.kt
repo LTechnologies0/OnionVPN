@@ -135,18 +135,13 @@ internal object TorControlEventParser {
                     } else {
                         null
                     }
+                    // Audit #10: meaningful signals bump stabilitySeq (the
+                    // consumer's edge trigger); CLOSED/NONE preserve the
+                    // previous signal + seq untouched.
                     status.copy(
                         failedCircuitsRecent = status.failedCircuitsRecent + 1,
                         lastCircEvent = "$st $id ${reason.orEmpty()}".trim(),
-                        // Do not sticky-preserve SOFT/HARD — recovery edge-triggers on code.
-                        lastStabilityAction = signal?.let { meaningfulAction(it) }.orEmpty()
-                            .ifEmpty { status.lastStabilityAction },
-                        lastStabilityCode = if (signal != null && signal.action != StabilityAction.NONE) {
-                            signal.code
-                        } else {
-                            status.lastStabilityCode
-                        },
-                    )
+                    ).applyStabilitySignal(signal)
                 } else {
                     status.copy(lastCircEvent = "$st $id")
                 }
@@ -186,15 +181,7 @@ internal object TorControlEventParser {
                     status.copy(
                         failedStreamsRecent = status.failedStreamsRecent + 1,
                         lastStreamEvent = "$st $target",
-                        lastStabilityAction = signal?.let { meaningfulAction(it) }
-                            ?.ifEmpty { status.lastStabilityAction }
-                            ?: status.lastStabilityAction,
-                        lastStabilityCode = if (signal != null && signal.action != StabilityAction.NONE) {
-                            signal.code
-                        } else {
-                            status.lastStabilityCode
-                        },
-                    )
+                    ).applyStabilitySignal(signal)
                 } else {
                     status.copy(lastStreamEvent = "$st $target")
                 }
@@ -212,21 +199,19 @@ internal object TorControlEventParser {
             event = TorControlEvent.OrConn(target, st, reason),
             statusPatch = { status ->
                 if (st == "CONNECTED") {
-                    status.copy(
-                        orConnCount = status.orConnCount + 1,
-                        lastStabilityAction = "",
-                        lastStabilityCode = "",
-                    )
+                    // Audit #10: do NOT clear the stability fields here.
+                    // ORCONN CONNECTED commonly lands moments after a
+                    // STREAM/CIRC failure signal, and the consumer is
+                    // poll-based (2s tick reading a conflatable
+                    // StateFlow) — clearing could erase a pending
+                    // SOFT/HARD hint before it is ever observed. The
+                    // fields are "last signal" state; stabilitySeq (not
+                    // field clearing) is the consumer's edge trigger,
+                    // so retaining them cannot re-fire a recovery.
+                    status.copy(orConnCount = status.orConnCount + 1)
                 } else {
                     val signal = StabilityClassifier.forOrConnReason(reason)
-                    status.copy(
-                        lastStabilityAction = meaningfulAction(signal).ifEmpty { status.lastStabilityAction },
-                        lastStabilityCode = if (signal.action != StabilityAction.NONE) {
-                            signal.code
-                        } else {
-                            status.lastStabilityCode
-                        },
-                    )
+                    status.applyStabilitySignal(signal)
                 }
             },
         )
@@ -234,4 +219,19 @@ internal object TorControlEventParser {
 
     private fun meaningfulAction(signal: StabilitySignal): String =
         if (signal.action == StabilityAction.NONE) "" else signal.action.name
+
+    /**
+     * Records a NEW stability signal (audit #10): sets action/code and
+     * bumps [TorControlStatus.stabilitySeq] so poll-based consumers can
+     * edge-trigger on sequence change. Null/NONE signals preserve the
+     * previous signal and sequence untouched (no spurious re-trigger).
+     */
+    private fun TorControlStatus.applyStabilitySignal(signal: StabilitySignal?): TorControlStatus {
+        if (signal == null || signal.action == StabilityAction.NONE) return this
+        return copy(
+            lastStabilityAction = meaningfulAction(signal),
+            lastStabilityCode = signal.code,
+            stabilitySeq = stabilitySeq + 1,
+        )
+    }
 }

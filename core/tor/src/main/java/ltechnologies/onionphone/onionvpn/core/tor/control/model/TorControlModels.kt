@@ -72,6 +72,17 @@ data class TorControlStatus(
     val lastStabilityAction: String = "",
     /** Wire code that produced [lastStabilityAction] (e.g. NOROUTE, SOCKS_3). */
     val lastStabilityCode: String = "",
+    /**
+     * Monotonic sequence of NEW stability-signal assignments (audit #10).
+     * Incremented on every meaningful signal (action != NONE) written by
+     * the event parser; never incremented by clears/preservations, and
+     * retained across ORCONN CONNECTED so a pending signal cannot be
+     * erased before the poll-based consumer observes it. Consumers
+     * edge-trigger on SEQUENCE change — not code equality — so a repeat
+     * failure with the same code re-arms. Resets to 0 only when the whole
+     * status is reset (disconnect), which consumers detect as a decrease.
+     */
+    val stabilitySeq: Long = 0L,
 )
 
 /**
