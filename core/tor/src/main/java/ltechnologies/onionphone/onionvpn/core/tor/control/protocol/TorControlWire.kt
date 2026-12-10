@@ -1,5 +1,6 @@
 package ltechnologies.onionphone.onionvpn.core.tor.control.protocol
 
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import ltechnologies.onionphone.onionvpn.core.model.TorNetPolicy
 
@@ -46,6 +47,90 @@ internal object TorControlWire {
             }
         }
         return "\"$escaped\""
+    }
+
+    /**
+     * Decodes QuotedString CONTENT (audit #15) — the raw characters between
+     * the surrounding quotes, with backslash escapes intact.
+     *
+     * Per control-spec §2.2, Tor escapes `"` and `\` with a backslash and
+     * emits other non-printable/non-ASCII bytes as octal `\ooo`. Decoding is
+     * byte-wise (octal yields raw bytes; the result is then UTF-8 decoded
+     * with replacement, so a multi-byte UTF-8 sequence carried as octals
+     * reassembles correctly). `\n`/`\t`/`\r` are tolerated conventionally;
+     * an unknown escape `\x` decodes to `x` itself (Tor never emits these —
+     * tolerance here only affects visibility of garbage, never framing,
+     * because tokenizers scan escapes BEFORE decoding).
+     */
+    fun decodeQuotedContent(content: String): String {
+        if (!content.contains('\\')) return content
+        val bytes = ByteArrayOutputStream(content.length)
+        var i = 0
+        fun writeChar(ch: Char) {
+            if (ch.code < 0x80) {
+                bytes.write(ch.code)
+            } else {
+                bytes.write(ch.toString().toByteArray(Charsets.UTF_8))
+            }
+        }
+        while (i < content.length) {
+            val ch = content[i]
+            if (ch != '\\' || i + 1 >= content.length) {
+                writeChar(ch)
+                i++
+                continue
+            }
+            when (val esc = content[i + 1]) {
+                '"', '\\' -> {
+                    bytes.write(esc.code)
+                    i += 2
+                }
+                'n' -> {
+                    bytes.write('\n'.code)
+                    i += 2
+                }
+                't' -> {
+                    bytes.write('\t'.code)
+                    i += 2
+                }
+                'r' -> {
+                    bytes.write('\r'.code)
+                    i += 2
+                }
+                in '0'..'7' -> {
+                    var value = 0
+                    var j = i + 1
+                    var digits = 0
+                    while (j < content.length && digits < 3 && content[j] in '0'..'7') {
+                        value = value * 8 + (content[j] - '0')
+                        j++
+                        digits++
+                    }
+                    bytes.write(value)
+                    i = j
+                }
+                else -> {
+                    writeChar(esc)
+                    i += 2
+                }
+            }
+        }
+        return bytes.toString("UTF-8")
+    }
+
+    /**
+     * Strips one pair of surrounding quotes (when present) and decodes the
+     * QuotedString content; unquoted values pass through unchanged (audit #15).
+     * Replaces the old `trim('"')` which neither honored escapes nor
+     * required balanced quotes.
+     */
+    fun stripAndDecodeQuoted(value: String): String {
+        val v = value.trim()
+        return if (v.length >= 2 && v.first() == '"' && v.last() == '"') {
+            decodeQuotedContent(v.substring(1, v.lastIndex))
+        } else {
+            v
+        }
     }
 
     /** SIGNAL names are uppercase keywords (control-spec §3.7, catalog wires). */

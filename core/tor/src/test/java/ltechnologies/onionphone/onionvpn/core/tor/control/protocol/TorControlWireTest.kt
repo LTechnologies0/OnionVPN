@@ -84,6 +84,37 @@ class TorControlWireTest {
         }
     }
 
+    /** Audit #15: QuotedString CString decoding (escapes + octal bytes). */
+    @Test
+    fun decodeQuotedContent_escapesAndOctal() {
+        // No backslash: fast path unchanged.
+        assertEquals("plain text", TorControlWire.decodeQuotedContent("plain text"))
+        // Escaped quote and backslash.
+        assertEquals("say \"hi\"", TorControlWire.decodeQuotedContent("""say \"hi\""""))
+        assertEquals("a\\b", TorControlWire.decodeQuotedContent("""a\\b"""))
+        // Octal byte escapes: \040 space, \011 tab, \042 quote.
+        assertEquals("a b", TorControlWire.decodeQuotedContent("""a\040b"""))
+        assertEquals("a\tb", TorControlWire.decodeQuotedContent("""a\011b"""))
+        assertEquals("a\"b", TorControlWire.decodeQuotedContent("""a\042b"""))
+        // Multi-byte UTF-8 carried as octals: \303\251 = é.
+        assertEquals("caf\u00e9", TorControlWire.decodeQuotedContent("""caf\303\251"""))
+        // Trailing lone backslash is kept literally.
+        assertEquals("end\\", TorControlWire.decodeQuotedContent("end\\"))
+        // Round-trip with the encoder for the chars it escapes.
+        val original = """quote " and backslash \ inside"""
+        val encoded = TorControlWire.quotedString(original)
+        assertEquals(original, TorControlWire.stripAndDecodeQuoted(encoded))
+    }
+
+    @Test
+    fun stripAndDecodeQuoted_balancedOnly() {
+        assertEquals("v", TorControlWire.stripAndDecodeQuoted("\"v\""))
+        assertEquals("", TorControlWire.stripAndDecodeQuoted("\"\""))
+        // Unquoted passes through; unbalanced quote is NOT stripped.
+        assertEquals("plain", TorControlWire.stripAndDecodeQuoted("plain"))
+        assertEquals("\"unterminated", TorControlWire.stripAndDecodeQuoted("\"unterminated"))
+    }
+
     @Test
     fun requireId_andFingerprint() {
         assertEquals("517", TorControlWire.requireCircuitOrStreamId("517"))

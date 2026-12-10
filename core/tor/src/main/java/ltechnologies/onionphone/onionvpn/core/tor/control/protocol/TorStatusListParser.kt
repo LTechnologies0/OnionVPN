@@ -59,7 +59,34 @@ object TorStatusListParser {
         )
     }
 
-    /** Split on spaces but keep KEY="quoted value" as one token. */
+    /**
+     * (index just past the closing quote, closed?) for a quoted region
+     * starting at [contentStart] (the char after the opening quote);
+     * unterminated regions run to line end with closed=false. Backslash
+     * escapes are honored (audit #15): `\"` does NOT close the string —
+     * the old scan stopped at the first `"`, truncating values containing
+     * escaped quotes and spilling their remainder into bogus tokens.
+     */
+    private fun scanQuotedEnd(line: String, contentStart: Int): Pair<Int, Boolean> {
+        var i = contentStart
+        while (i < line.length) {
+            when (line[i]) {
+                '\\' -> i += 2
+                '"' -> return (i + 1) to true
+                else -> i++
+            }
+        }
+        return line.length to false
+    }
+
+    /**
+     * Split on spaces but keep KEY="quoted value" as one token.
+     *
+     * Token contract (audit #15): KEY="…" tokens retain their raw quoted
+     * form (escapes intact) — [kv] strips+decodes. Standalone "…" tokens
+     * are returned DECODED (their only consumers are positional fields
+     * like the ADDRMAP expiry, where the decoded text is wanted).
+     */
     fun tokenize(line: String): List<String> {
         val out = ArrayList<String>()
         var i = 0
@@ -67,20 +94,18 @@ object TorStatusListParser {
             while (i < line.length && line[i].isWhitespace()) i++
             if (i >= line.length) break
             if (line[i] == '"') {
-                i++
-                val start = i
-                while (i < line.length && line[i] != '"') i++
-                out.add(line.substring(start, i))
-                if (i < line.length) i++
+                val contentStart = i + 1
+                val (end, closed) = scanQuotedEnd(line, contentStart)
+                val contentEnd = if (closed) end - 1 else end
+                out.add(TorControlWire.decodeQuotedContent(line.substring(contentStart, contentEnd)))
+                i = end
                 continue
             }
             val start = i
             while (i < line.length && !line[i].isWhitespace()) {
                 if (line[i] == '=' && i + 1 < line.length && line[i + 1] == '"') {
-                    // KEY="value"
-                    i += 2
-                    while (i < line.length && line[i] != '"') i++
-                    if (i < line.length) i++
+                    // KEY="value" — token ends at the (escape-aware) closing quote.
+                    i = scanQuotedEnd(line, i + 2).first
                     break
                 }
                 i++
@@ -90,8 +115,26 @@ object TorStatusListParser {
         return out
     }
 
+    /**
+     * Extracts `KEY="…"` from a raw payload (audit #15): escape-aware scan
+     * to the closing quote, then CString-decodes the content. Returns null
+     * when the key has no quoted form in the payload. Used where regex
+     * `KEY="([^"]*)"` truncated at the first escaped quote.
+     */
+    fun quotedValue(payload: String, key: String): String? {
+        val marker = "$key=\""
+        val markerIdx = payload.indexOf(marker)
+        if (markerIdx < 0) return null
+        val contentStart = markerIdx + marker.length
+        val (end, closed) = scanQuotedEnd(payload, contentStart)
+        val contentEnd = if (closed) end - 1 else end
+        return TorControlWire.decodeQuotedContent(payload.substring(contentStart, contentEnd))
+    }
+
     fun kv(parts: List<String>, key: String): String? =
-        parts.firstOrNull { it.startsWith("$key=") }?.substringAfter('=')?.trim('"')
+        parts.firstOrNull { it.startsWith("$key=") }
+            ?.substringAfter('=')
+            ?.let { TorControlWire.stripAndDecodeQuoted(it) }
 
     fun kvQuoted(parts: List<String>, key: String): String? = kv(parts, key)
 }

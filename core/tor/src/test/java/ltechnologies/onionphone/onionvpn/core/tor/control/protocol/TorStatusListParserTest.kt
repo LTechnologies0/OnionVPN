@@ -59,6 +59,49 @@ class TorStatusListParserTest {
         assertEquals(TunnelEndpoints.SOCKS_PROBE_PASS, TunnelEndpoints.socksProbePass())
     }
 
+    /** Audit #15: escaped quotes/spaces inside quoted kv must not truncate tokens. */
+    @Test
+    fun parseStreamLine_escapedQuotesAndSpaces() {
+        val line = """9 SUCCEEDED 3 example.com:443 PURPOSE=GENERAL """ +
+            """SOCKS_USERNAME="u10087" SOCKS_PASSWORD="p\"a\\s s" SOURCE_ADDR=10.8.0.2:1"""
+        val s = TorStatusListParser.parseStreamLine(line)
+        assertNotNull(s)
+        assertEquals("u10087", s!!.socksUsername)
+        assertEquals("p\"a\\s s", s.socksPassword)
+        assertEquals("10.8.0.2:1", s.sourceAddr)
+    }
+
+    /** Audit #15: octal-escaped bytes in quoted kv decode to real chars. */
+    @Test
+    fun parseCircuitLine_octalInQuotedKv() {
+        val line = """7 BUILT aaa PURPOSE=GENERAL SOCKS_USERNAME="u\06007" """
+        val c = TorStatusListParser.parseCircuitLine(line)
+        assertNotNull(c)
+        assertEquals("u007", c!!.socksUsername)
+    }
+
+    /** Audit #15: standalone quoted tokens are returned decoded. */
+    @Test
+    fun tokenize_standaloneQuotedDecoded() {
+        val q = 34.toChar() // "
+        val bs = 92.toChar() // backslash
+        val line = "host 1.2.3.4 ${q}2026-07-30 12:00:00${bs}${q}x${bs}${q}y$q tail"
+        val parts = TorStatusListParser.tokenize(line)
+        assertEquals(listOf("host", "1.2.3.4", "2026-07-30 12:00:00\"x\"y", "tail"), parts)
+    }
+
+    /** Audit #15: BOOTSTRAP SUMMARY/WARNING with escaped quotes survive. */
+    @Test
+    fun parseBootstrap_escapedQuotesInSummary() {
+        val parsed = TorControlEventParser.parseAsyncPayload(
+            """STATUS_CLIENT WARN BOOTSTRAP PROGRESS=15 TAG=handshake """ +
+                """SUMMARY="Handshake \"half\" done" WARNING="conn \"refused\" now" COUNT=2""",
+        )
+        val boot = parsed.event as TorControlEvent.Bootstrap
+        assertEquals("Handshake \"half\" done", boot.summary)
+        assertEquals("conn \"refused\" now", boot.warning)
+    }
+
     @Test
     fun parseCircuitStatus_multiline() {
         val body = """

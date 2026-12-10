@@ -35,9 +35,13 @@ internal object TorControlEventParser {
         val progress = Regex("""PROGRESS=(\d+)""")
             .find(payload)?.groupValues?.get(1)?.toIntOrNull() ?: return null
         val tag = Regex("""TAG=(\S+)""").find(payload)?.groupValues?.get(1).orEmpty()
-        val summary = Regex("""SUMMARY="([^"]*)"""").find(payload)?.groupValues?.get(1)
+        // Audit #15: escape-aware quoted extraction — the old [^"]* regex
+        // truncated SUMMARY/WARNING at the first escaped quote and never
+        // CString-decoded octal/quote escapes.
+        val summary = TorStatusListParser.quotedValue(payload, "SUMMARY")
             ?: Regex("""SUMMARY=(\S+)""").find(payload)?.groupValues?.get(1).orEmpty()
-        val warning = Regex("""WARNING="([^"]*)"""").find(payload)?.groupValues?.get(1)
+        val warning = TorStatusListParser.quotedValue(payload, "WARNING")
+            ?: Regex("""WARNING=(\S+)""").find(payload)?.groupValues?.get(1)
         val reason = Regex("""REASON=(\S+)""").find(payload)?.groupValues?.get(1)
         // Audit #12: RECOMMENDATION= was parsed by nobody and dropped.
         val recommendation = Regex("""RECOMMENDATION=(\S+)""").find(payload)?.groupValues?.get(1)

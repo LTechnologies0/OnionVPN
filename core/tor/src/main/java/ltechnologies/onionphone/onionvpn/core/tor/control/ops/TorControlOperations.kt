@@ -285,7 +285,11 @@ internal class TorControlOperations(
             if (!line.startsWith("250")) return@forEach
             val body = line.removePrefix("250-").removePrefix("250 ")
             val eq = body.indexOf('=')
-            if (eq > 0) out[body.substring(0, eq)] = body.substring(eq + 1).trim('"')
+            // Audit #15: balanced-quote strip + CString decode (was trim('"')).
+            if (eq > 0) {
+                out[body.substring(0, eq)] =
+                    TorControlWire.stripAndDecodeQuoted(body.substring(eq + 1))
+            }
         }
         return out
     }
