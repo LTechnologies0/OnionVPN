@@ -73,8 +73,12 @@ class ConnectionOwnerResolver(context: Context) {
                     @Suppress("NewApi")
                     connectivity.getConnectionOwnerUid(OsConstants.IPPROTO_TCP, peer, local)
                 } catch (error: SecurityException) {
+                    // Thrown precisely when we are momentarily not the active VPN
+                    // (e.g. seamless rebind). Like every other miss, fall through
+                    // to the retries and then the /proc fallback — returning here
+                    // would falsely reject legitimate peers on Waydroid/OEM.
                     Timber.w(error, "getConnectionOwnerUid denied for PAC client")
-                    return Process.INVALID_UID
+                    Process.INVALID_UID
                 } catch (error: Exception) {
                     Timber.w(error, "getConnectionOwnerUid failed for PAC client")
                     Process.INVALID_UID
