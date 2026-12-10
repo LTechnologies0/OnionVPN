@@ -51,8 +51,11 @@ class PacProxyServer(
         if (clientExecutor.isShutdown || clientExecutor.isTerminated) {
             clientExecutor = newClientExecutor()
         }
-        socksBridge.start()
+        // Bridge start included: a throw here previously left running=true
+        // pinned forever (compareAndSet guard above never passed again),
+        // so PAC could never be restarted without process death.
         val server = try {
+            socksBridge.start()
             ServerSocket(listenPort, 8, InetAddress.getByName(TunnelEndpoints.LOOPBACK))
         } catch (e: Exception) {
             running.set(false)
@@ -62,7 +65,8 @@ class PacProxyServer(
         }
         serverRef.set(server)
         val acceptServer = server
-        acceptThread = Thread({
+        try {
+            acceptThread = Thread({
             Timber.i("PAC server listening on loopback")
             while (!acceptServer.isClosed) {
                 try {
@@ -73,14 +77,33 @@ class PacProxyServer(
                         runCatching { client.close() }
                     }
                 } catch (_: SocketException) {
-                    break
+                    // Closed socket is terminal; transient accept errors
+                    // (EMFILE etc.) must not silently kill the listener —
+                    // mirror DnsCryptSocksBridge: break only when closed,
+                    // else back off briefly and keep accepting.
+                    if (acceptServer.isClosed) break
+                    Timber.d("PAC accept error — backing off")
+                    runCatching { Thread.sleep(200L) }
                 } catch (e: Exception) {
-                    if (!acceptServer.isClosed) Timber.d(e, "PAC accept error")
+                    if (acceptServer.isClosed) break
+                    Timber.d(e, "PAC accept error")
+                    runCatching { Thread.sleep(200L) }
                 }
             }
-        }, "onionvpn-pac-accept").apply {
-            isDaemon = true
-            start()
+            }, "onionvpn-pac-accept").apply {
+                isDaemon = true
+                start()
+            }
+        } catch (e: Exception) {
+            // Thread creation/start failed — roll back fully so a retry
+            // start() is not blocked by the running guard.
+            acceptThread = null
+            running.set(false)
+            serverRef.set(null)
+            runCatching { server.close() }
+            runCatching { socksBridge.stop() }
+            Timber.e(e, "PAC accept thread start failed")
+            throw e
         }
     }
 
