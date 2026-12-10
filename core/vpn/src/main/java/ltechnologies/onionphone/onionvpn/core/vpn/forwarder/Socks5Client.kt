@@ -35,6 +35,25 @@ class Socks5Client(
     private val handshakeTimeoutMs: Int = 120_000,
     private val protect: ((Socket) -> Boolean)? = null,
 ) {
+    private var handshakeDeadlineNs: Long = 0L
+
+    /**
+     * Set the socket read timeout to the REMAINING cumulative handshake
+     * budget. soTimeout is per-read; without re-arming from one deadline,
+     * greeting + auth + CONNECT reply can each take a fresh
+     * [handshakeTimeoutMs] (~360s worst-case thread pin, only loosely
+     * bounded by Tor's own SocksTimeout closing the stream).
+     */
+    private fun armRemainingTimeout(socket: Socket) {
+        val remainingMs = (handshakeDeadlineNs - System.nanoTime()) / 1_000_000L
+        if (remainingMs <= 0L) {
+            throw java.net.SocketTimeoutException(
+                "SOCKS5 cumulative handshake deadline exceeded (${handshakeTimeoutMs}ms)",
+            )
+        }
+        socket.soTimeout = remainingMs.toInt().coerceAtLeast(1)
+    }
+
     fun connect(destHost: String, destPort: Int): Socket {
         Timber.v("SOCKS5 CONNECT via socks dest_len=%d port=%d", destHost.length, destPort)
         val socket = openAuthedSocket()
@@ -42,6 +61,7 @@ class Socks5Client(
         val output = DataOutputStream(socket.getOutputStream())
         try {
             writeDestinationRequest(output, CMD_CONNECT, destHost, destPort)
+            armRemainingTimeout(socket)
             readSocksReply(input, "CONNECT")
         } catch (e: Exception) {
             runCatching { socket.close() }
@@ -80,6 +100,7 @@ class Socks5Client(
             val output = DataOutputStream(socket.getOutputStream())
             try {
                 writeDestinationRequest(output, CMD_RESOLVE, hostname, destPort = 0)
+                armRemainingTimeout(socket)
                 val addr = readResolveReply(input)
                 Timber.d("SOCKS5 RESOLVE ok")
                 return addr
@@ -113,7 +134,9 @@ class Socks5Client(
         }
         socket.tcpNoDelay = true
         socket.connect(InetSocketAddress(proxyHost, proxyPort), connectTimeoutMs)
-        socket.soTimeout = handshakeTimeoutMs
+        // One cumulative deadline for greeting + auth + reply (see armRemainingTimeout).
+        handshakeDeadlineNs = System.nanoTime() + handshakeTimeoutMs * 1_000_000L
+        armRemainingTimeout(socket)
         val input = DataInputStream(socket.getInputStream())
         val output = DataOutputStream(socket.getOutputStream())
 
@@ -132,6 +155,7 @@ class Socks5Client(
             output.writeByte(passBytes.size)
             output.write(passBytes)
             output.flush()
+            armRemainingTimeout(socket)
             val authVer = input.readUnsignedByte()
             val authStatus = input.readUnsignedByte()
             if (authVer != 0x01 || authStatus != 0x00) {
