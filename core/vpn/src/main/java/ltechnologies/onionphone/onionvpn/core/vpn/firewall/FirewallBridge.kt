@@ -47,6 +47,25 @@ object FirewallBridge {
      */
     @Volatile
     var injectToVpnTun: ((ByteArray, Int) -> Unit)? = null
+
+    /** Atomically install [callback] as the TUN injector (TunDnsMux start). */
+    @Synchronized
+    fun installInjectToVpnTun(callback: (ByteArray, Int) -> Unit) {
+        injectToVpnTun = callback
+    }
+
+    /**
+     * Clear the injector ONLY if [callback] is still the installed one
+     * (data-plane LOW): an overlapping stop from a previous session must
+     * not sever the live session's OVPN inbound path by nulling blindly.
+     * Check-and-clear is atomic under this object's monitor.
+     */
+    @Synchronized
+    fun clearInjectToVpnTunIfCurrent(callback: (ByteArray, Int) -> Unit) {
+        if (injectToVpnTun === callback) {
+            injectToVpnTun = null
+        }
+    }
 }
 
 /** Hot-path sink for ALLOW_OVPN IP packets (written instead of hev). */

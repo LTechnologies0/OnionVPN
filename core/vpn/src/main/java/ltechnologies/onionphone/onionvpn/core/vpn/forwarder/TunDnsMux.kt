@@ -91,6 +91,14 @@ class TunDnsMux(
     private val hevWriteLock = Any()
     private val automapWriteLock = Any()
 
+    /**
+     * The exact inject lambda this session installed in [FirewallBridge]
+     * (data-plane LOW), so [stop] can clear it identity-conditionally
+     * instead of nulling whatever a newer session has since installed.
+     */
+    @Volatile
+    private var installedInject: ((ByteArray, Int) -> Unit)? = null
+
     private var tunIn: FileInputStream? = null
     private var tunOut: FileOutputStream? = null
     private var hevIn: FileInputStream? = null
@@ -146,13 +154,15 @@ class TunDnsMux(
         tunOut = localTunOut
         hevOut = localHevOut
         automapHevOut = localAutomapOut
-        FirewallBridge.injectToVpnTun = { packet, length ->
+        val inject: (ByteArray, Int) -> Unit = { packet, length ->
             synchronized(tunWriteLock) {
                 if (running.get() && generation.get() == gen) {
                     runCatching { localTunOut.write(packet, 0, length) }
                 }
             }
         }
+        installedInject = inject
+        FirewallBridge.installInjectToVpnTun(inject)
 
         tunToHev = Thread({
             val localTunIn = FileInputStream(dupOwned(tunFd))
@@ -372,7 +382,15 @@ class TunDnsMux(
 
     fun stop() {
         val wasRunning = running.compareAndSet(true, false)
-        FirewallBridge.injectToVpnTun = null
+        // Identity-conditional clear (data-plane LOW): only null the bridge
+        // injector if it is still THIS session's lambda — an overlapping
+        // restart may already have installed the new session's injector,
+        // and a blind null would sever its OVPN inbound path.
+        val mine = installedInject
+        installedInject = null
+        if (mine != null) {
+            FirewallBridge.clearInjectToVpnTunIfCurrent(mine)
+        }
         // Always bump generation and close owned PFDs — even if start() never ran.
         generation.incrementAndGet()
         if (wasRunning) {
