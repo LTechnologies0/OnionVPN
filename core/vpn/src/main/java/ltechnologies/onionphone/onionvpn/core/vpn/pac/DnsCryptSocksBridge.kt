@@ -10,6 +10,8 @@ import java.net.Socket
 import java.net.SocketException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Future
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -43,6 +45,8 @@ class DnsCryptSocksBridge(
     private val serverRef = AtomicReference<ServerSocket?>(null)
     private var acceptThread: Thread? = null
     private var clientExecutor = newClientExecutor()
+    /** Bounded pipe pool — copy tasks must not spawn raw threads or block the client pool unboundedly. */
+    private var pipeExecutor = newPipeExecutor()
 
     fun updateUpstream(torSocks: Int, dnsCrypt: Int) {
         torSocksPort.set(torSocks.coerceAtLeast(0))
@@ -59,6 +63,9 @@ class DnsCryptSocksBridge(
         if (!running.compareAndSet(false, true)) return
         if (clientExecutor.isShutdown || clientExecutor.isTerminated) {
             clientExecutor = newClientExecutor()
+        }
+        if (pipeExecutor.isShutdown || pipeExecutor.isTerminated) {
+            pipeExecutor = newPipeExecutor()
         }
         val server = try {
             ServerSocket(listenPort, 32, InetAddress.getByName(TunnelEndpoints.LOOPBACK))
@@ -114,6 +121,8 @@ class DnsCryptSocksBridge(
         acceptThread = null
         clientExecutor.shutdownNow()
         runCatching { clientExecutor.awaitTermination(2, TimeUnit.SECONDS) }
+        pipeExecutor.shutdownNow()
+        runCatching { pipeExecutor.awaitTermination(2, TimeUnit.SECONDS) }
         Timber.i("PAC SOCKS bridge stopped")
     }
 
@@ -125,6 +134,17 @@ class DnsCryptSocksBridge(
             TimeUnit.SECONDS,
             ArrayBlockingQueue(32),
             { r -> Thread(r, "onionvpn-pac-socks").apply { isDaemon = true } },
+            ThreadPoolExecutor.AbortPolicy(),
+        ).apply { allowCoreThreadTimeOut(true) }
+
+    private fun newPipeExecutor(): ThreadPoolExecutor =
+        ThreadPoolExecutor(
+            2,
+            64,
+            60L,
+            TimeUnit.SECONDS,
+            ArrayBlockingQueue(64),
+            { r -> Thread(r, "onionvpn-pac-pipe").apply { isDaemon = true } },
             ThreadPoolExecutor.AbortPolicy(),
         ).apply { allowCoreThreadTimeOut(true) }
 
@@ -259,10 +279,19 @@ class DnsCryptSocksBridge(
                     ).connect(resolvedIp, port)
                 }
 
-                safeReply(output, REP_SUCCEEDED)
                 c.soTimeout = 0
                 remote.soTimeout = 0
-                pipe(c, remote)
+                // Submit pipes BEFORE the success reply: if the pool rejects,
+                // the client gets a truthful REP_GENERAL_FAILURE instead of
+                // 0x00 followed by a reset.
+                val pipes = startPipe(c, remote)
+                if (pipes == null) {
+                    Timber.d("PAC SOCKS pipe pool saturated — rejecting CONNECT")
+                    safeReply(output, REP_GENERAL_FAILURE)
+                    return
+                }
+                safeReply(output, REP_SUCCEEDED)
+                joinPipes(pipes, c, remote)
             } catch (e: Exception) {
                 if (isBenignSessionEnd(e)) {
                     Timber.v("PAC SOCKS session end: %s", e.javaClass.simpleName)
@@ -349,28 +378,60 @@ class DnsCryptSocksBridge(
             "interrupted" in msg
     }
 
-    private fun pipe(a: Socket, b: Socket) {
-        val t = Thread({
-            try {
-                a.getInputStream().copyTo(b.getOutputStream())
-            } catch (_: Exception) {
-            } finally {
-                runCatching { b.shutdownOutput() }
-                runCatching { a.close() }
-                runCatching { b.close() }
-            }
-        }, "onionvpn-pac-pipe")
-        t.isDaemon = true
-        t.start()
+    /**
+     * Submit both copy directions to the bounded pipe pool. Returns null
+     * (after closing both sockets) if the pool rejects — caller replies
+     * REP_GENERAL_FAILURE before any success reply was sent.
+     */
+    private fun startPipe(a: Socket, b: Socket): Pair<Future<*>, Future<*>>? {
+        val f1 = try {
+            pipeExecutor.submit { copyHalf(a, b) }
+        } catch (_: RejectedExecutionException) {
+            runCatching { a.close() }
+            runCatching { b.close() }
+            return null
+        }
+        val f2 = try {
+            pipeExecutor.submit { copyHalf(b, a) }
+        } catch (_: RejectedExecutionException) {
+            // First direction is running alone: force-close so it unblocks
+            // via exception, wait briefly for it to finish, then fail.
+            runCatching { a.close() }
+            runCatching { b.close() }
+            runCatching { f1.get(2, TimeUnit.SECONDS) }
+            return null
+        }
+        return f1 to f2
+    }
+
+    private fun joinPipes(pipes: Pair<Future<*>, Future<*>>, a: Socket, b: Socket) {
         try {
-            b.getInputStream().copyTo(a.getOutputStream())
+            pipes.first.get()
+            pipes.second.get()
         } catch (_: Exception) {
+            // Direction failure already half-closed in copyHalf; outer
+            // handleClient catch classifies/logging. Close below is final.
         } finally {
-            runCatching { a.shutdownOutput() }
             runCatching { a.close() }
             runCatching { b.close() }
         }
-        t.join(5_000)
+    }
+
+    /**
+     * One-directional copy with half-close semantics: on EOF/error, FIN the
+     * peer and bound the reverse direction with an idle drain timeout.
+     * Closing both sockets on first EOF (the old behavior) discarded
+     * in-flight response data after a client half-close.
+     */
+    private fun copyHalf(from: Socket, to: Socket) {
+        try {
+            from.getInputStream().copyTo(to.getOutputStream())
+        } catch (_: Exception) {
+            // Read/write failure — treat like EOF for half-close purposes.
+        } finally {
+            runCatching { to.shutdownOutput() }
+            runCatching { to.soTimeout = HALF_CLOSE_DRAIN_MS }
+        }
     }
 
     private fun resolveClientUid(client: Socket): Int =
@@ -390,6 +451,7 @@ class DnsCryptSocksBridge(
 
     companion object {
         private const val CMD_CONNECT = 0x01
+        private const val HALF_CLOSE_DRAIN_MS = 30_000
         private const val ATYP_IPV4 = 0x01
         private const val ATYP_DOMAIN = 0x03
         private const val ATYP_IPV6 = 0x04
