@@ -223,40 +223,64 @@ class CircuitLifecycleManager(
         }.onFailure { Timber.d(it, "CircuitLifecycleManager refresh failed") }
     }
 
+    /**
+     * Blocking CLOSECIRCUIT — off-main threads only (audit #17). The old
+     * main-thread branch launched the command async but returned
+     * success(Unit) BEFORE any ack: callers believed the circuit closed
+     * while failures were only logged. Main-thread callers must use
+     * [closeCircuitAsync]; this overload now fails truthfully instead.
+     */
     fun closeCircuit(id: String, ifUnused: Boolean = true): Result<Unit> {
         if (!control.isConnected) {
             return Result.failure(IllegalStateException("ControlPort unavailable (Arti or disconnected)"))
         }
         if (Looper.getMainLooper().isCurrentThread) {
-            scope.launch {
-                runCatching {
-                    control.closeCircuit(id, ifUnused)
-                    pendingIdleClose.remove(id)
-                    refreshFromGetInfoSync()
-                }.onFailure { Timber.d(it, "closeCircuit failed") }
-            }
-            return Result.success(Unit)
+            return Result.failure(
+                IllegalStateException(
+                    "closeCircuit blocks on control I/O — use closeCircuitAsync from the main thread",
+                ),
+            )
         }
-        return control.closeCircuit(id, ifUnused).also {
-            pendingIdleClose.remove(id)
+        return control.closeCircuit(id, ifUnused).also { result ->
+            // Only an acked close cancels a pending idle-close retry.
+            if (result.isSuccess) pendingIdleClose.remove(id)
             refreshFromGetInfoSync()
         }
     }
 
+    /**
+     * Async CLOSECIRCUIT for main-thread/UI callers (audit #17): runs the
+     * blocking op on the manager IO scope; the returned [Job] completes
+     * only after Tor's ack (or failure, which is logged — unsurfaced
+     * failures are the explicit contract of a fire-and-forget Job).
+     */
+    fun closeCircuitAsync(id: String, ifUnused: Boolean = true): Job = scope.launch {
+        closeCircuit(id, ifUnused).onFailure { Timber.w(it, "closeCircuit %s failed", id) }
+    }
+
+    /**
+     * Blocking EXTENDCIRCUIT — off-main threads only (audit #17). The old
+     * main-thread branch returned success("") before any ack, minting a
+     * fake empty circuit id. Main-thread callers must use
+     * [extendNewCircuitAsync].
+     */
     fun extendNewCircuit(): Result<String> {
         if (!control.isConnected) {
             return Result.failure(IllegalStateException("ControlPort unavailable (Arti or disconnected)"))
         }
         if (Looper.getMainLooper().isCurrentThread) {
-            scope.launch {
-                runCatching {
-                    control.extendNewCircuit()
-                    refreshFromGetInfoSync()
-                }.onFailure { Timber.d(it, "extendNewCircuit failed") }
-            }
-            return Result.success("")
+            return Result.failure(
+                IllegalStateException(
+                    "extendNewCircuit blocks on control I/O — use extendNewCircuitAsync from the main thread",
+                ),
+            )
         }
         return control.extendNewCircuit().also { refreshFromGetInfoSync() }
+    }
+
+    /** Async EXTENDCIRCUIT for main-thread/UI callers (audit #17). */
+    fun extendNewCircuitAsync(): Job = scope.launch {
+        extendNewCircuit().onFailure { Timber.w(it, "extendNewCircuit failed") }
     }
 
     private fun onStreamEvent(event: TorControlEvent.Stream) {

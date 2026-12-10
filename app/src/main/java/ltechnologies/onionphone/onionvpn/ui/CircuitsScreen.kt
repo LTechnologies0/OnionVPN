@@ -51,7 +51,9 @@ fun CircuitsScreen(
             CircuitActionButton(
                 label = "Extend new",
                 onClick = {
-                    lifecycle.extendNewCircuit()
+                    // Audit #17: main-thread buttons use the async APIs —
+                    // the sync overloads now fail truthfully on main.
+                    lifecycle.extendNewCircuitAsync()
                     lifecycle.refreshFromGetInfo()
                 },
                 icon = Icons.Filled.AddRoad,
@@ -86,9 +88,9 @@ fun CircuitsScreen(
                 appIcon = appIcon,
                 appContentDescription = appLabel,
                 primaryLabel = "Close if unused",
-                onPrimary = { lifecycle.closeCircuit(live.info.id, ifUnused = true) },
+                onPrimary = { lifecycle.closeCircuitAsync(live.info.id, ifUnused = true) },
                 secondaryLabel = "Force close",
-                onSecondary = { lifecycle.closeCircuit(live.info.id, ifUnused = false) },
+                onSecondary = { lifecycle.closeCircuitAsync(live.info.id, ifUnused = false) },
                 secondaryIcon = Icons.Filled.Close,
             )
         }
