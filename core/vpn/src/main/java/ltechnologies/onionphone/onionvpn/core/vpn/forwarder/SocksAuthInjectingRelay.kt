@@ -14,6 +14,7 @@ import java.net.SocketTimeoutException
 import java.net.UnknownHostException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -63,6 +64,13 @@ class SocksAuthInjectingRelay(
     private val liveSockets = java.util.Collections.newSetFromMap(
         java.util.concurrent.ConcurrentHashMap<Socket, Boolean>(),
     )
+    /**
+     * Pipe-half slots reserved BEFORE upstream CONNECT + success reply
+     * (mirrors SocksUidBridge): if the pipe pool is saturated the client
+     * gets a truthful REP_GENERAL_FAILURE instead of 0x00-then-RST, and
+     * no upstream circuit is burned for a session that cannot be piped.
+     */
+    private val pipeSlots = Semaphore(MAX_PIPE_HALF_SLOTS)
 
     fun updateUpstream(port: Int) {
         upstreamPort.set(port.coerceAtLeast(0))
@@ -281,7 +289,17 @@ class SocksAuthInjectingRelay(
         pipe: ThreadPoolExecutor,
     ) {
         var upstream: Socket? = null
+        var pipeSlotsHeld = false
         try {
+            if (!pipeSlots.tryAcquire(2)) {
+                Timber.d("SocksAuthInjectingRelay[%s] pipe pool full — rejecting CONNECT", label)
+                runCatching {
+                    clientOut.write(byteArrayOf(0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                    clientOut.flush()
+                }
+                return
+            }
+            pipeSlotsHeld = true
             val up = try {
                 Socks5Client(
                     proxyHost = upstreamHost,
@@ -310,11 +328,15 @@ class SocksAuthInjectingRelay(
             clientOut.write(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
             clientOut.flush()
 
+            // Slots reserved above: submit can only reject on executor
+            // shutdown (teardown), where the outer handler closes both
+            // sockets — the saturation case was already answered 0x01.
             val c2u = pipe.submit { copy(client, up) }
             val u2c = pipe.submit { copy(up, client) }
             c2u.get()
             u2c.get()
         } finally {
+            if (pipeSlotsHeld) pipeSlots.release(2)
             upstream?.let { liveSockets.remove(it) }
             runCatching { upstream?.close() }
         }
@@ -404,6 +426,8 @@ class SocksAuthInjectingRelay(
         private const val HANDSHAKE_TIMEOUT_MS = 120_000
         private const val MAX_SESSION_THREADS = 16
         private const val MAX_PIPE_THREADS = 32
+        /** Slots == pipe threads (one thread per direction half). */
+        private const val MAX_PIPE_HALF_SLOTS = MAX_PIPE_THREADS
         private const val POST_AUTH_CONNECT_WAIT_MS = 500
 
         data class Dest(val host: String, val port: Int, val cmd: Int = 0x01)

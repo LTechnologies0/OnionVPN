@@ -12,6 +12,7 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Future
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -49,6 +50,13 @@ class DnsCryptSocksBridge(
     private var clientExecutor = newClientExecutor()
     /** Bounded pipe pool — copy tasks must not spawn raw threads or block the client pool unboundedly. */
     private var pipeExecutor = newPipeExecutor()
+    /**
+     * Pipe-half slots reserved BEFORE upstream CONNECT + success reply
+     * (mirrors SocksUidBridge): capacity is proven before 0x00 goes on
+     * the wire, and the reply can then be written before any pipe
+     * thread touches the client stream.
+     */
+    private val pipeSlots = Semaphore(MAX_PIPE_HALF_SLOTS)
     private val uidMissSample = AtomicLong(0)
 
     fun updateUpstream(torSocks: Int, dnsCrypt: Int) {
@@ -149,7 +157,7 @@ class DnsCryptSocksBridge(
     private fun newPipeExecutor(): ThreadPoolExecutor =
         ThreadPoolExecutor(
             2,
-            64,
+            MAX_PIPE_THREADS,
             60L,
             TimeUnit.SECONDS,
             ArrayBlockingQueue(64),
@@ -166,6 +174,7 @@ class DnsCryptSocksBridge(
             val input = DataInputStream(handshakeDeadline.stream(c))
             val output = DataOutputStream(c.getOutputStream())
             var successReplied = false
+            var pipeSlotsHeld = false
             try {
                 // Greeting
                 val ver = input.readUnsignedByte()
@@ -241,6 +250,17 @@ class DnsCryptSocksBridge(
                     return
                 }
                 val (socksUser, socksPass) = pacSocksAuth(clientUid)
+                // Reserve pipe capacity BEFORE the upstream CONNECT and the
+                // success reply: replying 0x00 first and failing submit
+                // afterwards (old order) reset a session the client already
+                // believed established. Released in finally — covers the
+                // early returns below and exceptions during CONNECT.
+                if (!pipeSlots.tryAcquire(2)) {
+                    Timber.d("PAC SOCKS pipe pool full — rejecting CONNECT")
+                    safeReply(output, REP_GENERAL_FAILURE)
+                    return
+                }
+                pipeSlotsHeld = true
                 val resolvedIp: String
                 val remote: Socket = if (TunnelEndpoints.isOnionLikeHostname(host)) {
                     resolvedIp = ""
@@ -311,17 +331,19 @@ class DnsCryptSocksBridge(
 
                 c.soTimeout = 0
                 remote.soTimeout = 0
-                // Submit pipes BEFORE the success reply: if the pool rejects,
-                // the client gets a truthful REP_GENERAL_FAILURE instead of
-                // 0x00 followed by a reset.
-                val pipes = startPipe(c, remote)
-                if (pipes == null) {
-                    Timber.d("PAC SOCKS pipe pool saturated — rejecting CONNECT")
-                    safeReply(output, REP_GENERAL_FAILURE)
-                    return
-                }
+                // Success reply MUST be fully written before any pipe thread
+                // touches c.getOutputStream(): submitting first (old order)
+                // let a server-first banner (SSH/SMTP) race ahead of — or
+                // interleave with — the SOCKS reply bytes on the same wire.
+                // Capacity was reserved above, so submit can now only fail
+                // on executor shutdown (session being torn down anyway).
                 safeReply(output, REP_SUCCEEDED)
                 successReplied = true
+                val pipes = startPipe(c, remote)
+                if (pipes == null) {
+                    Timber.d("PAC SOCKS pipe submit failed after success reply — closing session")
+                    return
+                }
                 joinPipes(pipes, c, remote)
             } catch (e: Exception) {
                 if (isBenignSessionEnd(e)) {
@@ -332,6 +354,8 @@ class DnsCryptSocksBridge(
                 }
                 // Never append a second CONNECT reply once 0x00 is on the wire.
                 if (!successReplied) safeReply(output, REP_GENERAL_FAILURE)
+            } finally {
+                if (pipeSlotsHeld) pipeSlots.release(2)
             }
         }
     }
@@ -412,8 +436,9 @@ class DnsCryptSocksBridge(
 
     /**
      * Submit both copy directions to the bounded pipe pool. Returns null
-     * (after closing both sockets) if the pool rejects — caller replies
-     * REP_GENERAL_FAILURE before any success reply was sent.
+     * (after closing both sockets) only if the executor rejects despite
+     * the caller's reserved [pipeSlots] (shutdown race) — the success
+     * reply is already on the wire by then, so the caller just closes.
      */
     private fun startPipe(a: Socket, b: Socket): Pair<Future<*>, Future<*>>? {
         val f1 = try {
@@ -495,5 +520,8 @@ class DnsCryptSocksBridge(
         private const val REP_NOT_ALLOWED = 0x02
         private const val REP_COMMAND_NOT_SUPPORTED = 0x07
         private const val REP_ATYP_NOT_SUPPORTED = 0x08
+        /** Pipe pool max threads (see newPipeExecutor); slots == threads (one thread per half). */
+        private const val MAX_PIPE_THREADS = 64
+        private const val MAX_PIPE_HALF_SLOTS = MAX_PIPE_THREADS
     }
 }
