@@ -117,8 +117,13 @@ class SocksUidBridge(
             while (!acceptServer.isClosed) {
                 try {
                     val client = acceptServer.accept()
+                    // Snapshot peer UID at accept time — after pool dequeue the
+                    // peer may have disconnected and /proc resolution would miss.
+                    val peerUid = runCatching {
+                        ownerResolver.resolveAcceptedClientUid(client)
+                    }.getOrDefault(Process.INVALID_UID)
                     try {
-                        clientExecutor.execute { handleClient(client) }
+                        clientExecutor.execute { handleClient(client, peerUid) }
                     } catch (_: java.util.concurrent.RejectedExecutionException) {
                         runCatching { client.close() }
                     }
@@ -160,10 +165,10 @@ class SocksUidBridge(
         MemoryHygiene.afterHeavyWork("socks_uid_bridge_stop")
     }
 
-    private fun handleClient(client: Socket) {
+    private fun handleClient(client: Socket, peerUid: Int) {
         var handedOff = false
         try {
-            if (!isTrustedBridgePeer(client)) {
+            if (!isTrustedBridgePeer(client, peerUid)) {
                 VpnForwarderDebug.socksLog { "SocksUidBridge reject non-local peer" }
                 runCatching { client.close() }
                 return
@@ -320,10 +325,9 @@ class SocksUidBridge(
      * OK only because [negotiateHevAuth] requires the session secret before CONNECT;
      * dest-only [TcpFlowUidIndex] stamps are otherwise stealable by any local dialer.
      */
-    private fun isTrustedBridgePeer(client: Socket): Boolean {
-        val peer = ownerResolver.resolveAcceptedClientUid(client)
-        if (ConnectionOwnerResolver.isValidUid(peer)) {
-            return peer == Process.myUid()
+    private fun isTrustedBridgePeer(client: Socket, peerUid: Int): Boolean {
+        if (ConnectionOwnerResolver.isValidUid(peerUid)) {
+            return peerUid == Process.myUid()
         }
         // UID-miss fallback (Waydroid): loopback listen + hev session secret
         // below are the remaining gates. Never silent — sampled WARN.

@@ -87,8 +87,14 @@ class DnsCryptSocksBridge(
             while (!acceptServer.isClosed) {
                 try {
                     val client = acceptServer.accept()
+                    // Snapshot peer UID at accept time: after pool dequeue (or a
+                    // peer disconnect while queued) the /proc entry may be gone
+                    // and resolution would miss spuriously. Identity is bound
+                    // to this accepted socket's 5-tuple from here on.
+                    val clientUid = runCatching { resolveClientUid(client) }
+                        .getOrDefault(INVALID_UID_FALLBACK)
                     try {
-                        clientExecutor.execute { handleClient(client) }
+                        clientExecutor.execute { handleClient(client, clientUid) }
                     } catch (_: java.util.concurrent.RejectedExecutionException) {
                         runCatching { client.close() }
                     }
@@ -150,7 +156,7 @@ class DnsCryptSocksBridge(
             ThreadPoolExecutor.AbortPolicy(),
         ).apply { allowCoreThreadTimeOut(true) }
 
-    private fun handleClient(client: Socket) {
+    private fun handleClient(client: Socket, clientUid: Int) {
         client.use { c ->
             c.soTimeout = 30_000
             c.tcpNoDelay = true
@@ -218,7 +224,9 @@ class DnsCryptSocksBridge(
                     return
                 }
 
-                val clientUid = resolveClientUid(c)
+                // clientUid snapshot at accept() (see accept loop) — resolving
+                // here (after pool dequeue + greeting/CONNECT parse) missed
+                // whenever the peer socket vanished from /proc while queued.
                 if (!ConnectionOwnerResolver.isValidUid(clientUid)) {
                     // Fail-closed: shared IsolateSOCKSAuth "pac" would merge distinct apps.
                     // Sampled WARN (was VERBOSE — invisible in release log exports).
@@ -456,7 +464,7 @@ class DnsCryptSocksBridge(
     }
 
     private fun resolveClientUid(client: Socket): Int =
-        FirewallBridge.resolveSocksClientUid?.invoke(client) ?: -1
+        FirewallBridge.resolveSocksClientUid?.invoke(client) ?: INVALID_UID_FALLBACK
 
     /**
      * Per-client IsolateSOCKSAuth so PAC helpers do not share one circuit pool
@@ -471,6 +479,7 @@ class DnsCryptSocksBridge(
     }
 
     companion object {
+        private const val INVALID_UID_FALLBACK = -1
         private const val CMD_CONNECT = 0x01
         private const val HALF_CLOSE_DRAIN_MS = 30_000
         private const val ATYP_IPV4 = 0x01
