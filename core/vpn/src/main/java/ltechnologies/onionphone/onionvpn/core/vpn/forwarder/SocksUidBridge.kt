@@ -471,6 +471,7 @@ class SocksUidBridge(
                 hostname = hostname,
                 dnsCryptHost = TunnelEndpoints.LOOPBACK,
                 dnsCryptPort = dnsPort,
+                timeoutMs = DnsCryptResolver.BRIDGE_STUB_TIMEOUT_MS,
             )
             val v4 = ip.hostAddress ?: return null
             if (TunnelEndpoints.parseIpv4Literal(v4) == null) return null

@@ -259,6 +259,7 @@ class DnsCryptSocksBridge(
                                 hostname = host,
                                 dnsCryptHost = TunnelEndpoints.LOOPBACK,
                                 dnsCryptPort = dnsPort,
+                                timeoutMs = DnsCryptResolver.BRIDGE_STUB_TIMEOUT_MS,
                             )
                             ip.hostAddress ?: ip.hostName
                         }

@@ -22,6 +22,17 @@ import timber.log.Timber
 object DnsCryptResolver {
     private val queryId = AtomicInteger(1)
 
+    /**
+     * Bridge CONNECT-path budget for loopback stub lookups. The 120s default
+     * exists for cold-circuit PAC resolutions, but on the bridge hot path a
+     * stalled stub would pin a worker for the full DNSCrypt upstream timeout
+     * (120s) per CONNECT — exhausting the bridge pool. A warm local stub
+     * answers in ms (tunnel-start validation already warms DNSCrypt), so
+     * 10s is generous; exceeding it means the stub is stuck, and failing
+     * this CONNECT fast (hev/browser retries) beats pinning the worker.
+     */
+    const val BRIDGE_STUB_TIMEOUT_MS = 10_000
+
     fun resolveIpv4(
         hostname: String,
         dnsCryptHost: String,
