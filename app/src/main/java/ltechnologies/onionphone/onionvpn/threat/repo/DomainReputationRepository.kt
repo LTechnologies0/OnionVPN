@@ -223,7 +223,7 @@ class DomainReputationRepository @Inject constructor(
                 try {
                     val dest = sourceCacheFile(source.id)
                     val tmp = File(dest.absolutePath + ".tmp")
-                    downloadToFile(client, source.urls, tmp)
+                    downloadToFile(client, transport.socksPort, source.urls, tmp)
                     if (!tmp.renameTo(dest)) {
                         tmp.copyTo(dest, overwrite = true)
                         tmp.delete()
@@ -309,11 +309,11 @@ class DomainReputationRepository @Inject constructor(
         }
     }
 
-    private fun downloadToFile(client: OkHttpClient, urls: List<String>, dest: File) {
+    private fun downloadToFile(client: OkHttpClient, socksPort: Int, urls: List<String>, dest: File) {
         var lastError: Exception? = null
         for (url in urls) {
             try {
-                fetchBodyToFile(client, url, dest)
+                fetchBodyToFile(client, socksPort, url, dest)
                 if (dest.length() > 0L) return
             } catch (error: Exception) {
                 lastError = error
@@ -327,7 +327,7 @@ class DomainReputationRepository @Inject constructor(
         throw lastError ?: IllegalStateException("No blocklist mirrors configured")
     }
 
-    private fun fetchBodyToFile(client: OkHttpClient, url: String, dest: File) {
+    private fun fetchBodyToFile(client: OkHttpClient, socksPort: Int, url: String, dest: File) {
         val call = client.newCall(
             Request.Builder()
                 .url(url)
@@ -336,7 +336,7 @@ class DomainReputationRepository @Inject constructor(
                 .build(),
         )
         activeCall.set(call)
-        SocksJavaProxyAuth.withProbe {
+        SocksJavaProxyAuth.withProbe(socksPort) {
             val response = try {
                 call.execute()
             } finally {
@@ -381,7 +381,7 @@ class DomainReputationRepository @Inject constructor(
                 .build()
                 .also { cachedHttpClient.set(probePort to it) }
         Timber.i("Domain reputation download via Tor probe SOCKS :%d", probePort)
-        return HttpTransport(client, viaTor = true)
+        return HttpTransport(client, viaTor = true, socksPort = probePort)
     }
 
     /** Rename pre-unified HaGeZi cache files once. */
@@ -422,7 +422,7 @@ class DomainReputationRepository @Inject constructor(
     }
 }
 
-private data class HttpTransport(val client: OkHttpClient, val viaTor: Boolean)
+private data class HttpTransport(val client: OkHttpClient, val viaTor: Boolean, val socksPort: Int)
 
 data class DomainReputationStatus(
     val malwareEntries: Int = 0,

@@ -88,7 +88,7 @@ object ExitIpValidator {
                 .applyTorClientHardening()
                 .build()
         }
-        return SocksJavaProxyAuth.withCredentials(socksUser, socksPass) {
+        return SocksJavaProxyAuth.withCredentials(socksUser, socksPass, socksPort) {
             try {
                 val body = client.newCall(
                     Request.Builder().url(TOR_CHECK_URL).header("User-Agent", "OnionVPN").build(),

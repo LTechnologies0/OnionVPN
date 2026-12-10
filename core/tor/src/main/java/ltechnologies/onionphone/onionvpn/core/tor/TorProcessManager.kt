@@ -1494,7 +1494,7 @@ class TorProcessManager(
             return false
         }
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(TunnelEndpoints.LOOPBACK, port))
-        return SocksJavaProxyAuth.withProbe {
+        return SocksJavaProxyAuth.withProbe(port) {
             runCatching {
                 val client = OkHttpClient.Builder()
                     .proxy(proxy)

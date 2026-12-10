@@ -133,14 +133,16 @@ object MoatCircumventionClient {
             put("transports", JSONArray(transports))
             if (!country.isNullOrBlank()) put("country", country.trim().lowercase())
         }.toString()
-        val client = httpClient(socksPort)
-        val primary = postJson(client, BASE + "settings", body)
+        val port = socksPort?.takeIf { it > 0 }
+            ?: error("Tor SOCKS not ready — start the tunnel before requesting Moat bridges")
+        val client = httpClient(port)
+        val primary = postJson(client, port, BASE + "settings", body)
         val parsed = parseResponse(primary)
         if (parsed.settings.isNotEmpty()) {
             return@withContext parsed.copy(fromDefaults = false)
         }
         Timber.i("Moat settings empty (country=%s) — trying defaults", parsed.country)
-        val defaults = postJson(client, BASE + "defaults", body)
+        val defaults = postJson(client, port, BASE + "defaults", body)
         parseResponse(defaults).copy(
             fromDefaults = true,
             country = parsed.country ?: parseResponse(defaults).country,
@@ -181,14 +183,16 @@ object MoatCircumventionClient {
         @Suppress("UNUSED_PARAMETER") viaTor: Boolean = true,
         socksPort: Int? = null,
     ): List<String> = withContext(Dispatchers.IO) {
-        val client = httpClient(socksPort)
+        val port = socksPort?.takeIf { it > 0 }
+            ?: error("Tor SOCKS not ready — start the tunnel before requesting Moat bridges")
+        val client = httpClient(port)
         val req = Request.Builder()
             .url(BASE + "builtin")
             .header("Accept", "application/json")
             .header("User-Agent", "OnionVPN/moat")
             .get()
             .build()
-        val raw = SocksJavaProxyAuth.withProbe {
+        val raw = SocksJavaProxyAuth.withProbe(port) {
             client.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
@@ -264,14 +268,14 @@ object MoatCircumventionClient {
             .build()
     }
 
-    private fun postJson(client: OkHttpClient, url: String, json: String): String {
+    private fun postJson(client: OkHttpClient, socksPort: Int, url: String, json: String): String {
         val req = Request.Builder()
             .url(url)
             .header("Accept", "application/json")
             .header("User-Agent", "OnionVPN/moat")
             .post(json.toRequestBody(JSON))
             .build()
-        return SocksJavaProxyAuth.withProbe {
+        return SocksJavaProxyAuth.withProbe(socksPort) {
             client.newCall(req).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {

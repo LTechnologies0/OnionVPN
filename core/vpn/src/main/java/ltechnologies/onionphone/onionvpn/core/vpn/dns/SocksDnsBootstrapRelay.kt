@@ -453,7 +453,7 @@ class SocksDnsBootstrapRelay(
                 .build()
             val url = "https://${endpoint.sniHost}:${endpoint.port}${endpoint.path}"
             val body = udpQuery.toRequestBody(DNS_MESSAGE_MEDIA)
-            SocksJavaProxyAuth.withCredentials(socksUser, socksPass) {
+            SocksJavaProxyAuth.withCredentials(socksUser, socksPass, socksPort) {
                 client.newCall(
                     Request.Builder()
                         .url(url)
