@@ -1,6 +1,7 @@
 package ltechnologies.onionphone.onionvpn.core.tor
 
 import android.content.Context
+import android.system.Os
 import java.io.File
 import java.io.IOException
 import java.net.InetAddress
@@ -212,7 +213,13 @@ class TorProcessManager(
     var onDnsDependentResume: (suspend () -> Unit)? = null
 
     val configDirectory: File
-        get() = File(context.filesDir, "tor").also { it.mkdirs() }
+        get() = File(context.filesDir, "tor").also { dir ->
+            dir.mkdirs()
+            // Torrc audit #7: the Tor data dir holds the control socket,
+            // cookie auth material, and torrc — owner-only (0700). Reassert
+            // on every access so pre-existing looser perms get tightened.
+            runCatching { Os.chmod(dir.absolutePath, 448 /* 0o700 */) }
+        }
 
     val torrcFile: File
         get() = File(configDirectory, "torrc")
@@ -1197,9 +1204,31 @@ class TorProcessManager(
         outFile.delete()
     }
 
+    /**
+     * Torrc audit #7: atomic + owner-only file write (temp sibling, chmod
+     * 0600, rename). A killed/interrupted write can never leave a partial
+     * torrc at the destination for the next spawn/verify to choke on.
+     */
+    private fun writeFileAtomically(dest: File, content: String) {
+        val tmp = File(dest.parentFile, dest.name + ".tmp")
+        try {
+            tmp.writeText(content)
+            runCatching { Os.chmod(tmp.absolutePath, 384 /* 0o600 */) }
+            if (!tmp.renameTo(dest)) {
+                tmp.copyTo(dest, overwrite = true)
+                tmp.delete()
+            }
+            runCatching { Os.chmod(dest.absolutePath, 384 /* 0o600 */) }
+        } catch (e: Exception) {
+            runCatching { tmp.delete() }
+            throw e
+        }
+    }
+
     /** Step 2: write torrc from current preferences + ports. */
     private fun writeTorrc(ports: TunnelRuntimePorts) {
-        torrcFile.writeText(
+        writeFileAtomically(
+            torrcFile,
             TorConfigWriter.write(
                 dataDirectory = configDirectory.absolutePath,
                 socksPort = ports.torSocksPort,
@@ -1702,6 +1731,12 @@ class TorProcessManager(
             runtimePorts = null
         }
         runCatching { controlSocketFile.delete() }
+        // Torrc audit #7: don't leave auth material / config at rest after
+        // stop. Tor recreates the cookie on next start (CookieAuthentication
+        // 1) and writeTorrc regenerates the torrc; the editor reads the
+        // persisted fragment pref, not this file.
+        runCatching { cookieFile.delete() }
+        runCatching { torrcFile.delete() }
         MemoryHygiene.afterHeavyWork("tor_stop")
     }
 
