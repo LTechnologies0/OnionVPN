@@ -1,6 +1,7 @@
 package ltechnologies.onionphone.onionvpn.core.tor.config
 
 import java.io.File
+import java.io.IOException
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import ltechnologies.onionphone.onionvpn.core.model.TunnelPreferences
 import ltechnologies.onionphone.onionvpn.core.model.observability.OpTrace
@@ -88,6 +89,12 @@ object TorConfigWriter {
         nativeLibraryDir: String? = null,
         owningControllerPid: Int = 0,
     ): String {
+        // Torrc audit #1: paths are interpolated into torrc lines; a CR/LF,
+        // '#', or '"' in one would corrupt/inject directives. Production
+        // paths come from filesDir/nativeLibraryDir (never contain these) —
+        // fail closed rather than emit a broken torrc.
+        requireNoTorrcHazards(dataDirectory, "DataDirectory")
+        nativeLibraryDir?.let { requireNoTorrcHazards(it, "nativeLibraryDir") }
         val torrc = buildString {
         appendLine("DataDirectory $dataDirectory")
         appendLine("ClientOnly 1")
@@ -232,15 +239,21 @@ object TorConfigWriter {
             append(bridgeBlock)
         }
 
-        preferences.torEntryNodes.trim().takeIf { it.isNotEmpty() }?.let {
+        // Torrc audit #1: node values are interpolated into a LINE-BASED
+        // file where an embedded newline becomes new directives (and
+        // scalar options are last-wins, so an injected late line overrides
+        // hardening emitted earlier). Validate tokens at this sink —
+        // the live SETCONF path already rejects CRLF (#6/#9), the torrc
+        // writer must too, regardless of how prefs were populated.
+        validateNodeList(preferences.torEntryNodes, "EntryNodes").takeIf { it.isNotEmpty() }?.let {
             appendLine("EntryNodes $it")
             appendLine("StrictNodes 1")
         }
-        preferences.torExitNodes.trim().takeIf { it.isNotEmpty() }?.let {
+        validateNodeList(preferences.torExitNodes, "ExitNodes").takeIf { it.isNotEmpty() }?.let {
             appendLine("ExitNodes $it")
             appendLine("StrictNodes 1")
         }
-        preferences.torExcludeNodes.trim().takeIf { it.isNotEmpty() }?.let {
+        validateNodeList(preferences.torExcludeNodes, "ExcludeNodes").takeIf { it.isNotEmpty() }?.let {
             appendLine("ExcludeNodes $it")
             appendLine("StrictNodes 1")
         }
@@ -255,5 +268,106 @@ object TorConfigWriter {
         )
         OpTrace.info("tor", "torrc written socks=:$socksPort dns=:$dnsPort bytes=${torrc.length}")
         return torrc
+    }
+
+    // --- Torrc audit #1: node-list / path sink validation -------------------
+
+    private val COUNTRY_NODE_RE = Regex("""^\{[A-Za-z]{2}\}$|^\{\?\?\}$""")
+    private val FINGERPRINT_NODE_RE =
+        Regex("""^\$?[0-9A-Fa-f]{40}([~][A-Za-z0-9]{1,19}|=[A-Za-z0-9]{1,19})?$""")
+    private val NICKNAME_NODE_RE = Regex("""^[A-Za-z0-9]{1,19}$""")
+
+    private const val MAX_NODE_LIST_CHARS = 8_192
+    private const val MAX_NODE_TOKENS = 1_024
+
+    private fun requireNoTorrcHazards(value: String, label: String) {
+        if (value.any { it.code < 0x20 || it.code == 0x7F || it == '#' || it == '"' }) {
+            throw IOException("invalid torrc $label (control/#\" character)")
+        }
+    }
+
+    /**
+     * Canonicalizes + validates an Entry/Exit/ExcludeNodes value for torrc
+     * emission (torrc audit #1). Returns "" for blank input. Throws
+     * [IOException] on any hazard token — callers fail the Tor start
+     * closed rather than writing an injectable torrc.
+     *
+     * Accepted per-token forms (optional leading `!` negation):
+     * `{cc}` / `{??}` country, `$FP40` / `FP40` / `$FP~Nick` / `$FP=Nick`
+     * fingerprint, nickname, IPv4 literal, IPv4 CIDR, IPv4/IPv6 ranges
+     * (`a-b`), IPv6 literal (optionally bracketed) with optional `/prefix`.
+     */
+    internal fun validateNodeList(raw: String, label: String): String {
+        val v = raw.trim()
+        if (v.isEmpty()) return ""
+        if (v.length > MAX_NODE_LIST_CHARS) {
+            throw IOException("invalid torrc $label: exceeds $MAX_NODE_LIST_CHARS chars")
+        }
+        // Whole-value hazards first: CR/LF/control would inject torrc
+        // directives; '#' starts a torrc comment; '"' breaks quoting;
+        // trailing/interior '\' is a torrc line continuation.
+        if (v.any { it.code < 0x20 || it.code == 0x7F || it == '#' || it == '"' || it == '\\' }) {
+            throw IOException("invalid torrc $label (control/#\"\\ character)")
+        }
+        val tokens = v.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        if (tokens.size > MAX_NODE_TOKENS) {
+            throw IOException("invalid torrc $label: exceeds $MAX_NODE_TOKENS entries")
+        }
+        tokens.forEach { validateNodeToken(it, label) }
+        return tokens.joinToString(",")
+    }
+
+    private fun validateNodeToken(token0: String, label: String) {
+        val token = token0.removePrefix("!")
+        if (token.isEmpty()) invalidNode(token0, label)
+        when {
+            COUNTRY_NODE_RE.matches(token) -> Unit
+            FINGERPRINT_NODE_RE.matches(token) -> Unit
+            token.contains('-') && !token.contains(':') -> {
+                // IPv4 range a.b.c.d-e.f.g.h (nicknames/countries/fingerprints
+                // contain no '-' per the node-spec grammar).
+                val parts = token.split('-')
+                if (parts.size != 2 || parts.any { TunnelEndpoints.parseIpv4Literal(it) == null }) {
+                    invalidNode(token0, label)
+                }
+            }
+            token.contains(':') -> validateIpv6Node(token, label)
+            token.contains('/') -> {
+                val parts = token.split('/')
+                val prefix = parts.getOrNull(1)?.toIntOrNull()
+                if (parts.size != 2 ||
+                    TunnelEndpoints.parseIpv4Literal(parts[0]) == null ||
+                    prefix == null || prefix !in 0..32
+                ) {
+                    invalidNode(token0, label)
+                }
+            }
+            TunnelEndpoints.parseIpv4Literal(token) != null -> Unit
+            NICKNAME_NODE_RE.matches(token) -> Unit
+            else -> invalidNode(token0, label)
+        }
+    }
+
+    private fun validateIpv6Node(token: String, label: String) {
+        val addrPart = token.substringBefore('/')
+        val prefixPart = token.substringAfter('/', "").takeIf { token.contains('/') }
+        val rangeParts = addrPart.split('-')
+        if (rangeParts.size > 2) invalidNode(token, label)
+        rangeParts.forEach { part ->
+            val bare = part.removeSurrounding("[", "]")
+            if (TunnelEndpoints.parseIpv6LiteralBytes(bare) == null) invalidNode(token, label)
+        }
+        if (prefixPart != null) {
+            val prefix = prefixPart.toIntOrNull()
+            if (rangeParts.size != 1 || prefix == null || prefix !in 0..128) {
+                invalidNode(token, label)
+            }
+        }
+    }
+
+    private fun invalidNode(token: String, label: String): Nothing {
+        // Echo at most a truncated preview — prefs are local, but keep the
+        // exception (and any log of it) bounded.
+        throw IOException("invalid torrc $label node token '${token.take(32)}'")
     }
 }

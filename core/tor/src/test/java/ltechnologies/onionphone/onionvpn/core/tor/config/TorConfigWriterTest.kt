@@ -2,7 +2,9 @@ package ltechnologies.onionphone.onionvpn.core.tor.config
 
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import ltechnologies.onionphone.onionvpn.core.model.TunnelPreferences
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -92,6 +94,88 @@ class TorConfigWriterTest {
         assertTrue(torrc.contains("ControlSocket "))
         assertTrue(torrc.contains(TorConfigWriter.CONTROL_SOCKET_NAME))
         assertTrue(torrc.contains(TorConfigWriter.COOKIE_FILE_NAME))
+    }
+
+    /** Torrc audit #1: embedded newlines must never reach the torrc file. */
+    @Test
+    fun nodeList_injectionRejected() {
+        val lf = 10.toChar()
+        val cr = 13.toChar()
+        val bs = 92.toChar()
+        val attempts = listOf(
+            "{us}$lf" + "ORPort 9001",
+            "{us}$cr${lf}ControlPort 9051",
+            "{us}, {de}$lf" + "SocksPolicy accept *",
+            "{us} # comment",
+            "{us}\",\"{de}",
+            "{us}$bs",
+            "{us}$bs${lf}ORPort 9001",
+            "{usa}",
+            "{u}",
+            "not a node!",
+            "{us} ORPort",
+        )
+        for (bad in attempts) {
+            assertThrows("should reject: $bad", Exception::class.java) {
+                TorConfigWriter.validateNodeList(bad, "EntryNodes")
+            }
+            // And through the full writer (the actual sink).
+            assertThrows("writer should reject: $bad", Exception::class.java) {
+                TorConfigWriter.write(
+                    dataDirectory = "/tmp/tor",
+                    preferences = TunnelPreferences(torEntryNodes = bad),
+                )
+            }
+        }
+    }
+
+    /** Torrc audit #1: legitimate node forms pass and canonicalize. */
+    @Test
+    fun nodeList_validFormsPass() {
+        assertEquals("", TorConfigWriter.validateNodeList("  ", "ExitNodes"))
+        assertEquals("{us},{de}", TorConfigWriter.validateNodeList(" {us} , {de} ", "ExitNodes"))
+        assertEquals("{??}", TorConfigWriter.validateNodeList("{??}", "ExcludeNodes"))
+        assertEquals("!{ru}", TorConfigWriter.validateNodeList("!{ru}", "ExcludeNodes"))
+        val fp = "\$" + "A".repeat(40)
+        assertEquals(fp, TorConfigWriter.validateNodeList(fp, "EntryNodes"))
+        assertEquals("$fp~Guard1", TorConfigWriter.validateNodeList("$fp~Guard1", "EntryNodes"))
+        assertEquals("SomeGuard", TorConfigWriter.validateNodeList("SomeGuard", "EntryNodes"))
+        assertEquals("1.2.3.4", TorConfigWriter.validateNodeList("1.2.3.4", "ExcludeNodes"))
+        assertEquals("10.0.0.0/8", TorConfigWriter.validateNodeList("10.0.0.0/8", "ExcludeNodes"))
+        assertEquals(
+            "1.2.3.4-1.2.3.9",
+            TorConfigWriter.validateNodeList("1.2.3.4-1.2.3.9", "ExcludeNodes"),
+        )
+        assertEquals(
+            "2001:db8::1",
+            TorConfigWriter.validateNodeList("2001:db8::1", "ExcludeNodes"),
+        )
+        assertEquals(
+            "2001:db8::/32",
+            TorConfigWriter.validateNodeList("2001:db8::/32", "ExcludeNodes"),
+        )
+        // Full writer emits validated lines.
+        val torrc = TorConfigWriter.write(
+            dataDirectory = "/tmp/tor",
+            preferences = TunnelPreferences(
+                torEntryNodes = "{us},{de}",
+                torExcludeNodes = "!{ru}",
+            ),
+        )
+        assertTrue(torrc.contains("EntryNodes {us},{de}"))
+        assertTrue(torrc.contains("ExcludeNodes !{ru}"))
+    }
+
+    /** Torrc audit #1: hazard characters in interpolated paths fail closed. */
+    @Test
+    fun write_hazardPathRejected() {
+        val lf = 10.toChar()
+        assertThrows(Exception::class.java) {
+            TorConfigWriter.write(dataDirectory = "/tmp/tor$lf" + "ORPort 9001")
+        }
+        assertThrows(Exception::class.java) {
+            TorConfigWriter.write(dataDirectory = "/tmp/tor#x")
+        }
     }
 
     /** Control audit #3: PID ownership emitted only when a PID is supplied. */
