@@ -97,7 +97,12 @@ internal class OpenVpnAndroidManagement(
         server = null
         thread?.interrupt()
         thread = null
-        pendingProtectFds.clear()
+        // Drain-and-close queued ancillary copies (caller-owned fds) instead
+        // of discarding them unclosed — each would leak until process death.
+        while (true) {
+            val fd = pendingProtectFds.poll() ?: break
+            runCatching { Os.close(fd) }
+        }
         if (sockFile.exists()) sockFile.delete()
         // Unblock any waiter if stop raced before bind completed.
         if (listeningLatch.count > 0L) listeningLatch.countDown()
@@ -205,7 +210,7 @@ internal class OpenVpnAndroidManagement(
                 val fd = pendingProtectFds.poll()
                 val ok = if (fd != null) {
                     val fdInt = reflectGetInt(fd)
-                    if (fdInt >= 0) {
+                    val result = if (fdInt >= 0) {
                         protectSocket(fdInt).also { protected ->
                             Timber.i("OVPN PROTECTFD fd=%d ok=%s", fdInt, protected)
                         }
@@ -213,6 +218,11 @@ internal class OpenVpnAndroidManagement(
                         Timber.w("OVPN PROTECTFD invalid ancillary fd")
                         false
                     }
+                    // Ancillary fds are caller-owned copies: protect() acted on
+                    // the shared open file description, OpenVPN keeps its own
+                    // fd — close our copy or every (re)connect leaks one fd.
+                    runCatching { Os.close(fd) }
+                    result
                 } else {
                     Timber.w("OVPN PROTECTFD with no ancillary fd")
                     false
