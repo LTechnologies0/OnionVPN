@@ -656,7 +656,9 @@ class TunDnsMux(
                 // IP version transport; NODATA for AAAA/other so stubs do not hang.
                 val dnsPayload = when (parsedQuery.qtype) {
                     DnsOnionAutomapReply.TYPE_A -> {
-                        val virtIp = OnionAutomapAllocator.ipv4ForHostname(host)
+                        // Null = allocator cap / host-range exhausted — drop the
+                        // query fail-closed (never reuse a live virtual IP).
+                        val virtIp = OnionAutomapAllocator.ipv4ForHostname(host) ?: return
                         DnsOnionAutomapReply.buildAResponse(
                             packet,
                             dnsOffset,

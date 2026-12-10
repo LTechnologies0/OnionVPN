@@ -3,6 +3,8 @@ package ltechnologies.onionphone.onionvpn.core.vpn.dns
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -49,7 +51,7 @@ class OnionAutomapRoutingTest {
         val a = OnionAutomapAllocator.ipv4ForHostname(ddgOnion)
         val b = OnionAutomapAllocator.ipv4ForHostname(ddgOnion)
         assertEquals(a, b)
-        assertTrue(TunnelEndpoints.isAutomapVirtualIpv4(a))
+        assertTrue(TunnelEndpoints.isAutomapVirtualIpv4(a!!))
         assertEquals(ddgOnion, DnsHostnameCache.lookup(a))
 
         val qname = encodeDnsName(ddgOnion)
@@ -71,12 +73,58 @@ class OnionAutomapRoutingTest {
         OnionAutomapAllocator.clear()
         DnsHostnameCache.clear()
         val virt = OnionAutomapAllocator.ipv4ForHostname(ddgOnion)
-        assertTrue(TunnelEndpoints.isAutomapVirtual(virt))
+        assertTrue(TunnelEndpoints.isAutomapVirtual(virt!!))
         assertFalse(TunnelEndpoints.isOnionLikeHostname(virt))
         assertEquals(ddgOnion, DnsHostnameCache.lookup(virt))
         assertTrue(TunnelEndpoints.isOnionLikeHostname(DnsHostnameCache.lookup(virt)!!))
         OnionAutomapAllocator.clear()
         DnsHostnameCache.clear()
+    }
+
+    @Test
+    fun allocatorRefusesBeyondCapWithoutWrapping() {
+        OnionAutomapAllocator.clear()
+        DnsHostnameCache.clear()
+        val saved = OnionAutomapAllocator.maxAllocations
+        OnionAutomapAllocator.maxAllocations = 4
+        try {
+            val ips = (1..4).map { OnionAutomapAllocator.ipv4ForHostname("h$it.onion") }
+            assertTrue(ips.all { it != null })
+            assertEquals(4, ips.distinct().size)
+            // Beyond cap: refused (null), never a wrapped alias of a live IP.
+            assertNull(OnionAutomapAllocator.ipv4ForHostname("overflow.onion"))
+            // Existing allocations stay stable.
+            assertEquals(ips[0], OnionAutomapAllocator.ipv4ForHostname("h1.onion"))
+            assertEquals("h1.onion", DnsHostnameCache.lookup(ips[0]!!))
+        } finally {
+            OnionAutomapAllocator.maxAllocations = saved
+            OnionAutomapAllocator.clear()
+            DnsHostnameCache.clear()
+        }
+    }
+
+    @Test
+    fun hostnameCacheRefusesNewAutomapBeyondCap() {
+        DnsHostnameCache.clear()
+        val saved = DnsHostnameCache.maxAutomapEntries
+        DnsHostnameCache.maxAutomapEntries = 2
+        try {
+            DnsHostnameCache.put("10.192.0.1", "a.onion")
+            DnsHostnameCache.put("10.192.0.2", "b.onion")
+            DnsHostnameCache.put("10.192.0.3", "c.onion")
+            assertNotNull(DnsHostnameCache.lookup("10.192.0.1"))
+            assertNotNull(DnsHostnameCache.lookup("10.192.0.2"))
+            assertNull(DnsHostnameCache.lookup("10.192.0.3"))
+            // Updating an existing Automap mapping is still allowed.
+            DnsHostnameCache.put("10.192.0.1", "a2.onion")
+            assertEquals("a2.onion", DnsHostnameCache.lookup("10.192.0.1"))
+            // Non-Automap learning is unaffected by the Automap cap.
+            DnsHostnameCache.put("93.184.216.34", "example.com")
+            assertEquals("example.com", DnsHostnameCache.lookup("93.184.216.34"))
+        } finally {
+            DnsHostnameCache.maxAutomapEntries = saved
+            DnsHostnameCache.clear()
+        }
     }
 
     private fun encodeDnsName(hostname: String): ByteArray {
