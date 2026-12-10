@@ -266,7 +266,8 @@ object TorConfigWriter {
         appendLine("NumPrimaryGuards 2")
         appendLine("NumDirectoryGuards 3")
         appendLine("EnforceDistinctSubnets 1")
-        appendLine("StrictNodes 0")
+        // StrictNodes emitted ONCE after the node groups below (torrc
+        // audit #10) — it applies solely to ExcludeNodes per the manual.
 
         // Cap pending builds. Default Tor is 32; forum.torproject.org users raise to 128 under
         // "already have N circuits pending". Apps SocksPort no longer uses IsolateDestAddr, so
@@ -310,18 +311,21 @@ object TorConfigWriter {
         // hardening emitted earlier). Validate tokens at this sink —
         // the live SETCONF path already rejects CRLF (#6/#9), the torrc
         // writer must too, regardless of how prefs were populated.
-        validateNodeList(preferences.torEntryNodes, "EntryNodes").takeIf { it.isNotEmpty() }?.let {
-            appendLine("EntryNodes $it")
-            appendLine("StrictNodes 1")
-        }
-        validateNodeList(preferences.torExitNodes, "ExitNodes").takeIf { it.isNotEmpty() }?.let {
-            appendLine("ExitNodes $it")
-            appendLine("StrictNodes 1")
-        }
-        validateNodeList(preferences.torExcludeNodes, "ExcludeNodes").takeIf { it.isNotEmpty() }?.let {
-            appendLine("ExcludeNodes $it")
-            appendLine("StrictNodes 1")
-        }
+        val entryNodes = validateNodeList(preferences.torEntryNodes, "EntryNodes")
+        val exitNodes = validateNodeList(preferences.torExitNodes, "ExitNodes")
+        val excludeNodes = validateNodeList(preferences.torExcludeNodes, "ExcludeNodes")
+        if (entryNodes.isNotEmpty()) appendLine("EntryNodes $entryNodes")
+        if (exitNodes.isNotEmpty()) appendLine("ExitNodes $exitNodes")
+        if (excludeNodes.isNotEmpty()) appendLine("ExcludeNodes $excludeNodes")
+        // Torrc audit #10: StrictNodes emitted exactly once. Per the Tor
+        // manual it "applies to neither ExcludeExitNodes nor to ExitNodes,
+        // nor to MiddleNodes" — it governs ONLY ExcludeNodes. The old
+        // emission (0 up front + 1 per non-blank group, last-wins) made
+        // ExcludeNodes strict whenever Entry/Exit were set, and implied
+        // Entry/Exit strictness that does not exist. Now: 1 iff
+        // ExcludeNodes is set. Mirrored in live SETCONF
+        // (TorControlOperations.buildSetNodePrefsCommand).
+        appendLine("StrictNodes ${if (excludeNodes.isNotEmpty()) 1 else 0}")
 
         // Torrc audit #5: user fragment LAST (scalar last-wins lets the
         // user adjust non-invariant options), validated against the

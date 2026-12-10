@@ -1307,7 +1307,7 @@ fun SettingsScreen(
             minLines = 3,
         )
         Text(
-            text = "Node countries (StrictNodes)",
+            text = "Node countries",
             style = MaterialTheme.typography.titleMedium,
         )
         when {

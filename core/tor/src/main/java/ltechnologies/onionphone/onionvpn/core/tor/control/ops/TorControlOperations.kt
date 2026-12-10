@@ -374,8 +374,11 @@ internal class TorControlOperations(
          * (GETCONF) to RESETCONF-to-default for these list options on
          * Tor 0.4.9.16, whose defaults are NULL (and matches
          * TorConfigWriter, which omits blank groups from torrc).
-         * StrictNodes always explicit. Match TorConfigWriter:
-         * StrictNodes 1 whenever any constraint is set.
+         * StrictNodes always explicit. Match TorConfigWriter (torrc
+         * audit #10): StrictNodes 1 iff ExcludeNodes is set — per the
+         * manual it applies solely to ExcludeNodes (neither ExitNodes
+         * nor EntryNodes); the old "any constraint" rule silently made
+         * exclusions strict for entry/exit-only prefs.
          */
         internal fun buildSetNodePrefsCommand(
             entry: String,
@@ -390,7 +393,7 @@ internal class TorControlOperations(
                 }
                 return "$key=${TorControlWire.quotedString(v)}"
             }
-            val strict = entry.isNotBlank() || exit.isNotBlank() || exclude.isNotBlank()
+            val strict = exclude.isNotBlank()
             return "SETCONF ${term("EntryNodes", entry)} ${term("ExitNodes", exit)} " +
                 "${term("ExcludeNodes", exclude)} StrictNodes=${if (strict) 1 else 0}"
         }

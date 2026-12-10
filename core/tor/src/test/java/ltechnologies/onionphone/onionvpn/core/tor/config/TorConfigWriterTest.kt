@@ -330,6 +330,29 @@ class TorConfigWriterTest {
         }
     }
 
+    /** Torrc audit #10: StrictNodes emitted once; 1 iff ExcludeNodes set. */
+    @Test
+    fun strictNodes_emittedOnce_excludeOnly() {
+        fun strictLines(torrc: String): List<String> =
+            torrc.lineSequence().filter { it.startsWith("StrictNodes ") }.toList()
+
+        val none = TorConfigWriter.write(dataDirectory = "/tmp/tor")
+        assertEquals(listOf("StrictNodes 0"), strictLines(none))
+
+        val entryOnly = TorConfigWriter.write(
+            dataDirectory = "/tmp/tor",
+            preferences = TunnelPreferences(torEntryNodes = "{us}", torExitNodes = "{de}"),
+        )
+        assertEquals(listOf("StrictNodes 0"), strictLines(entryOnly))
+
+        val withExclude = TorConfigWriter.write(
+            dataDirectory = "/tmp/tor",
+            preferences = TunnelPreferences(torExcludeNodes = "{ru}"),
+        )
+        assertEquals(listOf("StrictNodes 1"), strictLines(withExclude))
+        assertTrue(withExclude.contains("ExcludeNodes {ru}"))
+    }
+
     /** Control audit #3: PID ownership emitted only when a PID is supplied. */
     @Test
     fun owningControllerProcess_emittedOnlyWithPid() {

@@ -29,7 +29,8 @@ class TorControlOperationsTest {
     @Test
     fun buildSetNodePrefsCommand_mixed() {
         assertEquals(
-            "SETCONF EntryNodes=\"{us}\" ExitNodes ExcludeNodes StrictNodes=1",
+            // Torrc audit #10: entry-only -> StrictNodes=0 (applies solely to ExcludeNodes).
+            "SETCONF EntryNodes=\"{us}\" ExitNodes ExcludeNodes StrictNodes=0",
             TorControlOperations.buildSetNodePrefsCommand("{us}", "", ""),
         )
         assertEquals(
@@ -47,7 +48,7 @@ class TorControlOperationsTest {
     fun buildSetNodePrefsCommand_quotesAndRejects() {
         // QuotedString escaping applies inside the single command.
         assertEquals(
-            "SETCONF EntryNodes=\"say \\\"hi\\\"\" ExitNodes ExcludeNodes StrictNodes=1",
+            "SETCONF EntryNodes=\"say \\\"hi\\\"\" ExitNodes ExcludeNodes StrictNodes=0",
             TorControlOperations.buildSetNodePrefsCommand("say \"hi\"", "", ""),
         )
         val cr = 13.toChar()
