@@ -1,5 +1,6 @@
 package ltechnologies.onionphone.onionvpn.bridges
 
+import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
@@ -12,6 +13,7 @@ import ltechnologies.onionphone.onionvpn.core.model.net.SecureTorHttp.applyTorCl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
@@ -33,6 +35,10 @@ import timber.log.Timber
 object MoatCircumventionClient {
     private const val BASE = "https://bridges.torproject.org/moat/circumvention/"
     private val JSON = "application/json; charset=utf-8".toMediaType()
+    /** Legit Moat JSON is a few KB; 1 MiB is a generous storage/heap guard. */
+    private const val MAX_JSON_BODY_BYTES = 1024 * 1024
+    /** Error bodies are only logged (capped) — never reflected into UI text. */
+    private const val MAX_ERROR_BODY_BYTES = 8 * 1024
 
     /** Prefer reliable PTs first; webtunnel last (CDN/TLS sensitive). */
     private val TRANSPORT_RANK = listOf(
@@ -194,11 +200,13 @@ object MoatCircumventionClient {
             .build()
         val raw = SocksJavaProxyAuth.withProbe(port) {
             client.newCall(req).execute().use { resp ->
-                val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    error("Moat builtin HTTP ${resp.code}: ${text.take(200)}")
+                    val errText = resp.body.readCappedText(MAX_ERROR_BODY_BYTES)
+                    Timber.w("Moat builtin HTTP %d body_prefix=%s", resp.code, errText?.take(200))
+                    error("Moat builtin HTTP ${resp.code}")
                 }
-                text
+                resp.body.readCappedText(MAX_JSON_BODY_BYTES)
+                    ?: error("Moat builtin response too large")
             }
         }
         val root = JSONObject(raw)
@@ -268,6 +276,28 @@ object MoatCircumventionClient {
             .build()
     }
 
+    /**
+     * Read at most [maxBytes] of body as UTF-8; null when absent, declared
+     * oversize, or streamed past the cap. (.string() loaded the whole body
+     * before any truncation — an unbounded allocation from the network.)
+     */
+    private fun ResponseBody?.readCappedText(maxBytes: Int): String? {
+        val body = this ?: return null
+        if (body.contentLength() > maxBytes) return null
+        val source = body.source()
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = source.read(buf)
+            if (n == -1) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
+    }
+
     private fun postJson(client: OkHttpClient, socksPort: Int, url: String, json: String): String {
         val req = Request.Builder()
             .url(url)
@@ -277,11 +307,13 @@ object MoatCircumventionClient {
             .build()
         return SocksJavaProxyAuth.withProbe(socksPort) {
             client.newCall(req).execute().use { resp ->
-                val text = resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
-                    error("Moat HTTP ${resp.code}: ${text.take(200)}")
+                    val errText = resp.body.readCappedText(MAX_ERROR_BODY_BYTES)
+                    Timber.w("Moat HTTP %d body_prefix=%s", resp.code, errText?.take(200))
+                    error("Moat HTTP ${resp.code}")
                 }
-                text
+                resp.body.readCappedText(MAX_JSON_BODY_BYTES)
+                    ?: error("Moat response too large")
             }
         }
     }

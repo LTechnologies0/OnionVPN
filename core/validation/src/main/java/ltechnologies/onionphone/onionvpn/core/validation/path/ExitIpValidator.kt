@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import androidx.core.content.getSystemService
+import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
@@ -17,6 +18,7 @@ import ltechnologies.onionphone.onionvpn.core.model.ValidationStatus
 import ltechnologies.onionphone.onionvpn.core.model.net.SecureTorHttp.applyTorClientHardening
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
 import org.json.JSONObject
 import timber.log.Timber
 
@@ -34,6 +36,8 @@ import timber.log.Timber
  */
 object ExitIpValidator {
     private const val TOR_CHECK_URL = "https://check.torproject.org/api/ip"
+    /** Exit-ip JSON is ~200 bytes; cap guards against unbounded .string() allocation. */
+    private const val MAX_RESPONSE_BYTES = 64 * 1024
     private val IPV4_REGEX = Regex("""^(\d{1,3}\.){3}\d{1,3}$""")
     private val httpClients = java.util.concurrent.ConcurrentHashMap<Int, OkHttpClient>()
 
@@ -96,7 +100,9 @@ object ExitIpValidator {
                     if (!response.isSuccessful) {
                         return@use null to "HTTP ${response.code}"
                     }
-                    response.body?.string().orEmpty() to null
+                    val text = response.body.readCappedText(MAX_RESPONSE_BYTES)
+                        ?: return@use null to "oversized exit-ip response"
+                    text to null
                 }
                 val err = body.second
                 if (err != null) {
@@ -112,6 +118,24 @@ object ExitIpValidator {
                 TorCheckResult(null, null, error.message ?: "check.torproject.org unreachable")
             }
         }
+    }
+
+    /** Read at most [maxBytes] of body as UTF-8; null when absent/oversize. */
+    private fun ResponseBody?.readCappedText(maxBytes: Int): String? {
+        val body = this ?: return null
+        if (body.contentLength() > maxBytes) return null
+        val source = body.source()
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val n = source.read(buf)
+            if (n == -1) break
+            total += n
+            if (total > maxBytes) return null
+            out.write(buf, 0, n)
+        }
+        return String(out.toByteArray(), Charsets.UTF_8)
     }
 
     private fun checkEgressNotLocal(
