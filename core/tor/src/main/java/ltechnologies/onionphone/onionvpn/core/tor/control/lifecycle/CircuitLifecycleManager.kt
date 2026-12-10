@@ -76,6 +76,18 @@ class CircuitLifecycleManager(
     private val circuits = ConcurrentHashMap<String, LiveCircuit>()
     /** Circuit ids waiting for idle grace before CLOSECIRCUIT IfUnused. */
     private val pendingIdleClose = ConcurrentHashMap<String, Long>()
+
+    // Audit #11: keyed async IO dispatched off the event collector.
+    // hopsJobs implement latest-wins conflation per circuit (hopsWanted);
+    // pendingCloses coalesce duplicate CLOSECIRCUITs per circuit. Neither
+    // EVER cancels a running job: cancelling mid-command would interrupt
+    // the transport latch and tear the control socket down.
+    private val hopsLock = Any()
+    private val hopsJobs = ConcurrentHashMap<String, Job>()
+    private val hopsWanted = ConcurrentHashMap<String, String>()
+    private val closeLock = Any()
+    private val pendingCloses = ConcurrentHashMap<String, Job>()
+
     private val countryLookup = RelayCountryLookup(control, torDataDirectory)
 
     private val _circuits = MutableStateFlow<List<LiveCircuit>>(emptyList())
@@ -94,6 +106,12 @@ class CircuitLifecycleManager(
         }
         running = true
         eventsJob = scope.launch {
+            // Audit #11: this collector must ONLY update maps/publish and
+            // dispatch blocking IO (GeoIP GETINFOs, CLOSECIRCUIT) to the
+            // keyed async jobs below. When it blocked on control I/O
+            // (up to 30s per call), BW/STREAM/CIRC bursts overflowed the
+            // SharedFlow's 64-slot DROP_OLDEST buffer and events were
+            // silently discarded, leaving stale live state.
             control.events.collect { event ->
                 when (event) {
                     is TorControlEvent.Stream -> onStreamEvent(event)
@@ -129,6 +147,11 @@ class CircuitLifecycleManager(
         streams.clear()
         circuits.clear()
         pendingIdleClose.clear()
+        synchronized(hopsLock) {
+            hopsJobs.clear()
+            hopsWanted.clear()
+        }
+        synchronized(closeLock) { pendingCloses.clear() }
         _circuits.value = emptyList()
         _streams.value = emptyList()
     }
@@ -165,7 +188,9 @@ class CircuitLifecycleManager(
                     streamByCirc[c.id].orEmpty().any { streamLongLived(it.id, now) } ||
                     sids.size > 1
                 if (sids.isNotEmpty()) pendingIdleClose.remove(c.id)
-                val hops = hopsFor(c.path, existing)
+                // Audit #11: cached hops now; async fill dispatched, never
+                // blocking this refresh on GeoIP GETINFOs.
+                val hops = cachedHopsOrSchedule(c.id, c.path, existing)
                 circuits[c.id] = LiveCircuit(
                     info = c,
                     streamIds = sids,
@@ -298,10 +323,9 @@ class CircuitLifecycleManager(
             "FAILED" -> {
                 circuits.remove(event.id)
                 pendingIdleClose.remove(event.id)
-                // Failed builds: ensure Tor frees resources (control-spec CLOSECIRCUIT).
-                if (control.isConnected) {
-                    runCatching { control.closeCircuit(event.id, ifUnused = false) }
-                }
+                // Failed builds: ensure Tor frees resources (control-spec
+                // CLOSECIRCUIT). Async (#11) — never block the collector.
+                scheduleCloseCircuit(event.id, ifUnused = false, why = "circuit FAILED")
             }
             else -> {
                 val prev = circuits[event.id]
@@ -323,7 +347,7 @@ class CircuitLifecycleManager(
                     lastActivityMs = now,
                     stickyAuth = sticky,
                     longLived = sticky || prev?.longLived == true,
-                    hops = hopsFor(event.path, prev),
+                    hops = cachedHopsOrSchedule(event.id, event.path, prev),
                 )
             }
         }
@@ -369,10 +393,99 @@ class CircuitLifecycleManager(
         )
     }
 
-    private fun hopsFor(path: String, prev: LiveCircuit?): List<RelayCountryLookup.Hop> {
+    /**
+     * Cached hops for [path] (audit #11): returns immediately with the
+     * previous circuit's hops when the path is unchanged, otherwise
+     * dispatches the blocking GeoIP lookup to [scheduleHops] and returns
+     * what's valid now (empty for a new path). The async job republishes
+     * when hops land.
+     */
+    private fun cachedHopsOrSchedule(
+        circuitId: String,
+        path: String,
+        prev: LiveCircuit?,
+    ): List<RelayCountryLookup.Hop> {
         if (path.isBlank()) return prev?.hops.orEmpty()
-        if (prev != null && prev.info.path == path && prev.hops.isNotEmpty()) return prev.hops
-        return countryLookup.hopsForPath(path)
+        if (prev != null && prev.info.path == path) {
+            if (prev.hops.isNotEmpty()) return prev.hops
+            scheduleHops(circuitId, path)
+            return prev.hops
+        }
+        scheduleHops(circuitId, path)
+        return emptyList()
+    }
+
+    /**
+     * Latest-wins GeoIP resolution per circuit (audit #11). Records the
+     * wanted path; a running job picks it up on completion (conflation
+     * by re-check), so bursts of path updates queue at most one extra
+     * lookup instead of one blocking lookup per event.
+     */
+    private fun scheduleHops(circuitId: String, path: String) {
+        if (path.isBlank()) return
+        hopsWanted[circuitId] = path
+        synchronized(hopsLock) {
+            if (hopsJobs[circuitId]?.isActive == true) return
+            launchHopsLocked(circuitId)
+        }
+    }
+
+    /**
+     * Caller must hold [hopsLock]. NEVER cancels a running job:
+     * cancelling mid-GETINFO would interrupt the transport latch and
+     * tear the control socket down (sockets audit #8) — superseded
+     * work is conflated via [hopsWanted] re-checks instead.
+     */
+    private fun launchHopsLocked(circuitId: String) {
+        val job = scope.launch {
+            val path = hopsWanted[circuitId] ?: return@launch
+            val hops = runCatching { countryLookup.hopsForPath(path) }
+                .getOrDefault(emptyList())
+            val live = circuits[circuitId]
+            if (live != null && live.info.path == path && hops.isNotEmpty()) {
+                circuits[circuitId] = live.copy(hops = hops)
+                publish()
+            }
+            synchronized(hopsLock) {
+                // Only this job can be registered for circuitId here:
+                // scheduleHops launches only when none is active, and
+                // the chained relaunch below happens in this same lock.
+                hopsJobs.remove(circuitId)
+                val wanted = hopsWanted[circuitId]
+                when {
+                    wanted == null -> Unit
+                    wanted == path -> hopsWanted.remove(circuitId, path)
+                    else -> launchHopsLocked(circuitId)
+                }
+            }
+        }
+        hopsJobs[circuitId] = job
+    }
+
+    /**
+     * Coalesced async CLOSECIRCUIT (audit #11): at most one in flight per
+     * circuit; duplicates fold into it instead of stacking blocking
+     * 30s commands on the collector/poll threads. Never cancels the
+     * in-flight job (transport-latch teardown hazard, see above).
+     */
+    private fun scheduleCloseCircuit(circuitId: String, ifUnused: Boolean, why: String) {
+        if (!control.isConnected) return
+        synchronized(closeLock) {
+            if (pendingCloses[circuitId]?.isActive == true) return
+            val job = scope.launch {
+                runCatching { control.closeCircuit(circuitId, ifUnused) }
+                    .onSuccess {
+                        Timber.d("CLOSECIRCUIT IfUnused=%s %s (%s)", ifUnused, circuitId, why)
+                    }
+                    .onFailure { Timber.d(it, "CLOSECIRCUIT %s skipped (%s)", circuitId, why) }
+            }
+            pendingCloses[circuitId] = job
+            job.invokeOnCompletion {
+                synchronized(closeLock) {
+                    if (pendingCloses[circuitId] === job) pendingCloses.remove(circuitId)
+                }
+            }
+        }
     }
 
     /**
@@ -409,10 +522,8 @@ class CircuitLifecycleManager(
         }
         // Only non-auth / ephemeral circuits get soft teardown.
         if (streamFailed) {
-            if (control.isConnected) {
-                control.closeCircuit(circuitId, ifUnused = true)
-                    .onSuccess { Timber.d("CLOSECIRCUIT IfUnused $circuitId (stream FAILED)") }
-            }
+            // Async (#11): this runs inside the event collector.
+            scheduleCloseCircuit(circuitId, ifUnused = true, why = "stream FAILED")
             circuits.remove(circuitId)
             pendingIdleClose.remove(circuitId)
         } else {
@@ -431,9 +542,9 @@ class CircuitLifecycleManager(
             pendingIdleClose.remove(id)
             val circ = circuits[id] ?: continue
             if (circ.streamIds.isNotEmpty() || circ.stickyAuth || circ.longLived) continue
-            control.closeCircuit(id, ifUnused = true)
-                .onSuccess { Timber.d("CLOSECIRCUIT IfUnused $id (idle grace)") }
-                .onFailure { Timber.d(it, "CLOSECIRCUIT $id skipped") }
+            // Async (#11): keyed/coalesced — a slow close no longer stalls
+            // the poll loop behind the next due circuit's 30s command.
+            scheduleCloseCircuit(id, ifUnused = true, why = "idle grace")
             circuits.remove(id)
         }
     }
