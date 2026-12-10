@@ -82,26 +82,62 @@ class TorControlClient {
         // MUST NOT use a non-32-byte file (partially-written cookie ->
         // 515 + Tor closes). readCookieHex awaits a short read briefly.
         val cookieHex = readCookieHex(cookieFile)
-        transport.open(controlSocketPath)
+        // Audit #8: the post-open pipeline is TRANSACTIONAL. Any failure
+        // closes the transport before propagating, so a half-authenticated
+        // socket can never linger with status.connected=false while
+        // transport.isOpen=true (which made ensureClassicControlConnected
+        // skip re-running this pipeline, leaving events unsubscribed for
+        // the whole session).
+        try {
+            transport.open(controlSocketPath)
 
-        transport.command("AUTHENTICATE $cookieHex")
-        // NO TAKEOWNERSHIP (control audit #3): connection ownership would
-        // make Tor exit on every socket teardown (timeout/cap/write
-        // failure), contradicting reopen-on-same-process reconnect. The
-        // lifetime tie is PID-based instead: torrc carries
-        // __OwningControllerProcess <app pid> (TorConfigWriter), which Tor
-        // polls — it survives socket closes and dies with the app.
-        // One feature per call — USEFEATURE is all-or-nothing on unknown names.
-        runCatching { transport.command("USEFEATURE VERBOSE_NAMES") }
-        runCatching { transport.command("USEFEATURE EXTENDED_EVENTS") }
-        subscribeClientEvents(bridgesConfigured)
-        refreshBootstrap()
-        _status.update { it.copy(connected = true, lastError = null) }
+            transport.command("AUTHENTICATE $cookieHex")
+            // NO TAKEOWNERSHIP (control audit #3): connection ownership would
+            // make Tor exit on every socket teardown (timeout/cap/write
+            // failure), contradicting reopen-on-same-process reconnect. The
+            // lifetime tie is PID-based instead: torrc carries
+            // __OwningControllerProcess <app pid> (TorConfigWriter), which Tor
+            // polls — it survives socket closes and dies with the app.
+            // One feature per call — USEFEATURE is all-or-nothing on unknown
+            // names. Only a 552 unknown-name reply is swallowed (#8);
+            // transport failures propagate into the transactional catch.
+            useFeatureBestEffort("VERBOSE_NAMES")
+            useFeatureBestEffort("EXTENDED_EVENTS")
+            subscribeClientEvents(bridgesConfigured)
+            refreshBootstrap()
+            if (!transport.isOpen) {
+                throw IOException("control transport closed during connect")
+            }
+            // Derive from isOpen inside the CAS update (#8): a reader-end
+            // callback racing this point must not be overwritten back to
+            // connected=true on a dead socket.
+            _status.update {
+                if (transport.isOpen) it.copy(connected = true, lastError = null)
+                else it.copy(connected = false, lastError = "control transport closed during connect")
+            }
+            if (!transport.isOpen) {
+                throw IOException("control transport closed during connect")
+            }
+        } catch (error: Exception) {
+            transport.closeQuietly()
+            _status.update { it.copy(connected = false, lastError = error.message) }
+            throw error
+        }
         Timber.i(
             "Tor control connected (%s) bridges=%s",
             controlSocketPath.name,
             bridgesConfigured,
         )
+    }
+
+    /** USEFEATURE with 552-only swallow (#8); see [connect]. */
+    private fun useFeatureBestEffort(feature: String) {
+        try {
+            transport.command("USEFEATURE $feature")
+        } catch (error: Exception) {
+            if (!TorControlWire.isUnrecognizedKeywordError(error)) throw error
+            Timber.v("USEFEATURE skip %s (%s)", feature, error.message)
+        }
     }
 
     /**
@@ -117,10 +153,17 @@ class TorControlClient {
 
         fun tryAddOne(event: String) {
             if (event.isBlank() || active.split(' ').contains(event)) return
-            runCatching {
+            // Audit #8: only a 552 unknown-event reply is skippable (Tor
+            // leaves the mask unchanged). A transport failure (e.g. the
+            // 30s timeout tearing the socket down) propagates into
+            // connect()'s transactional catch instead of being swallowed
+            // while the loop pointlessly retries on a dead transport and
+            // connect() then reported connected=true on it.
+            try {
                 transport.command("SETEVENTS $active $event")
                 active = "$active $event"
-            }.onFailure { err ->
+            } catch (err: Exception) {
+                if (!TorControlWire.isUnrecognizedKeywordError(err)) throw err
                 // Expected on older / stripped Tor — no stack in APP export.
                 Timber.v("SETEVENTS skip %s (%s)", event, err.message)
             }

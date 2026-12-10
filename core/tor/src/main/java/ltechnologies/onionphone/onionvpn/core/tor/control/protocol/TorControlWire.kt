@@ -79,6 +79,18 @@ internal object TorControlWire {
         return v
     }
 
+    /**
+     * True for a spec 552 "unrecognized keyword/name" error reply — the
+     * ONLY connect-pipeline failure that is safe to swallow for optional
+     * USEFEATURE/SETEVENTS additions (audit #8). Transport failures
+     * (timeout/interrupt/disconnect/cap) surface as different IOException
+     * messages and must propagate. Tor leaves the SETEVENTS mask
+     * unchanged on a 552, so incremental optional subscription stays
+     * correct when one is skipped.
+     */
+    fun isUnrecognizedKeywordError(error: Throwable?): Boolean =
+        error?.message?.startsWith("552") == true
+
     fun requireCircuitOrStreamId(id: String, label: String = "id"): String {
         val v = id.trim()
         if (!ID_RE.matches(v)) {

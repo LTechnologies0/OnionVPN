@@ -1,5 +1,6 @@
 package ltechnologies.onionphone.onionvpn.core.tor.control.protocol
 
+import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
@@ -56,6 +57,20 @@ class TorControlWireTest {
         assertThrows(Exception::class.java) { TorControlWire.requireGetConfKey("DisableNetwork=1") }
         assertThrows(Exception::class.java) { TorControlWire.requireGetConfKey("DisableNetwork\r\nSIGNAL SHUTDOWN") }
         assertThrows(Exception::class.java) { TorControlWire.requireGetConfKey("has space") }
+    }
+
+    /** Audit #8: only 552 unknown-keyword replies are connect-swallowable. */
+    @Test
+    fun isUnrecognizedKeywordError_only552() {
+        assertTrue(TorControlWire.isUnrecognizedKeywordError(IOException("552 Unrecognized event \"FOO\"")))
+        assertTrue(TorControlWire.isUnrecognizedKeywordError(IOException("552 Unknown feature")))
+        assertFalse(TorControlWire.isUnrecognizedKeywordError(IOException("control command timeout: SETEVENTS")))
+        assertFalse(TorControlWire.isUnrecognizedKeywordError(IOException("control command interrupted: USEFEATURE")))
+        assertFalse(TorControlWire.isUnrecognizedKeywordError(IOException("515 Authentication failed")))
+        assertFalse(TorControlWire.isUnrecognizedKeywordError(IOException("Tor control not connected")))
+        assertFalse(TorControlWire.isUnrecognizedKeywordError(IOException("250 OK")))
+        assertFalse(TorControlWire.isUnrecognizedKeywordError(IOException()))
+        assertFalse(TorControlWire.isUnrecognizedKeywordError(null))
     }
 
     @Test
