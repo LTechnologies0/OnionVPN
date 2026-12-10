@@ -16,6 +16,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import ltechnologies.onionphone.onionvpn.core.model.DnsResolverMode
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import ltechnologies.onionphone.onionvpn.core.model.TunnelFailure
@@ -165,7 +167,14 @@ class HevSocks5TunForwarder(
             OpTrace.warn("hev", "Failed to stop hev-socks5-tunnel", error)
             Timber.w(error, "Failed to stop hev-socks5-tunnel")
         }
-        worker.getAndSet(null)?.cancel()
+        val w = worker.getAndSet(null)
+        w?.cancel()
+        // TProxyStartService is a blocking native call cancel() cannot unwind;
+        // bounded-join so it cannot race the tunDup close below (a reused fd
+        // integer would receive the native worker's TUN I/O).
+        if (w != null) {
+            runBlocking { withTimeoutOrNull(2_000L) { w.join() } }
+        }
         supervisor.cancelChildren()
         uidBridge?.stop()
         uidBridge = null
