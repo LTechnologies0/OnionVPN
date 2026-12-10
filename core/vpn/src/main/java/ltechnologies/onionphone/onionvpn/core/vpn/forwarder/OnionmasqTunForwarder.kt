@@ -19,8 +19,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
 import ltechnologies.onionphone.onionvpn.core.model.DnsResolverMode
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import ltechnologies.onionphone.onionvpn.core.model.TunnelFailure
@@ -334,25 +332,21 @@ class OnionmasqTunForwarder(
         }
         val automapWorker = automapHevWorker.getAndSet(null)
         automapWorker?.cancel()
-        // Bounded join before automapHevEnd.close(): the Automap hev native
-        // call blocks and cancel() cannot unwind it — closing the fd integer
-        // under still-live native I/O races integer reuse.
-        if (automapWorker != null) {
-            runBlocking { withTimeoutOrNull(2_000L) { automapWorker.join() } }
-        }
+        // Bounded joins via the leak guard (M7): each fd closes ONLY if its
+        // native worker confirmed exit within budget; on timeout the fd is
+        // retained (leaked) rather than closed under live native I/O. The
+        // Automap hev native call blocks and cancel() cannot unwind it.
+        NativeFdLeakGuard.joinWorkerOrLeakFd(automapWorker, automapHevEnd, "onionmasq-automap-hev")
+        automapHevEnd = null
         uidBridge?.stop()
         uidBridge = null
         val nativeWorker = worker.getAndSet(null)
         nativeWorker?.cancel()
-        if (nativeWorker != null) {
-            runBlocking { withTimeoutOrNull(2_000L) { nativeWorker.join() } }
-        }
-        supervisor.cancelChildren()
-        // Only if start() failed before detachFd(); after detach, native owns the fd.
-        runCatching { omEnd?.close() }
+        // omEnd is live only if start() failed before detachFd(); after
+        // detach, native owns the fd and the guard joins/logs only (fd=null).
+        NativeFdLeakGuard.joinWorkerOrLeakFd(nativeWorker, omEnd, "onionmasq-native")
         omEnd = null
-        runCatching { automapHevEnd?.close() }
-        automapHevEnd = null
+        supervisor.cancelChildren()
     }
 
     fun isRunning(): Boolean = running.get() && proxyOwned.get()

@@ -16,8 +16,6 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeoutOrNull
 import ltechnologies.onionphone.onionvpn.core.model.DnsResolverMode
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import ltechnologies.onionphone.onionvpn.core.model.TunnelFailure
@@ -169,17 +167,15 @@ class HevSocks5TunForwarder(
         }
         val w = worker.getAndSet(null)
         w?.cancel()
-        // TProxyStartService is a blocking native call cancel() cannot unwind;
-        // bounded-join so it cannot race the tunDup close below (a reused fd
-        // integer would receive the native worker's TUN I/O).
-        if (w != null) {
-            runBlocking { withTimeoutOrNull(2_000L) { w.join() } }
-        }
+        // TProxyStartService is a blocking native call cancel() cannot unwind.
+        // Bounded join; tunDup closes ONLY if the worker exited — on timeout
+        // it is deliberately leaked (retained) instead of closing the integer
+        // under live native I/O, where reuse would corrupt an unrelated fd (M7).
+        NativeFdLeakGuard.joinWorkerOrLeakFd(w, tunDup, "hev")
+        tunDup = null
         supervisor.cancelChildren()
         uidBridge?.stop()
         uidBridge = null
-        tunDup?.close()
-        tunDup = null
     }
 
     private fun buildConfig(
