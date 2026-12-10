@@ -11,8 +11,10 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
-import java.util.concurrent.Executors
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -223,15 +225,21 @@ class SocksDnsBootstrapRelay(
                 val query = buf.copyOf(packet.length)
                 val client = packet.address
                 val clientPort = packet.port
-                pool.execute {
-                    if (!running.get()) return@execute
-                    val answer = resolveQuery(query) ?: return@execute
-                    if (!running.get()) return@execute
-                    runCatching {
-                        sock.send(DatagramPacket(answer, answer.size, client, clientPort))
-                    }.onFailure {
-                        if (running.get()) Timber.d(it, "SocksDnsBootstrapRelay UDP send failed")
+                try {
+                    pool.execute {
+                        if (!running.get()) return@execute
+                        val answer = resolveQuery(query) ?: return@execute
+                        if (!running.get()) return@execute
+                        runCatching {
+                            sock.send(DatagramPacket(answer, answer.size, client, clientPort))
+                        }.onFailure {
+                            if (running.get()) Timber.d(it, "SocksDnsBootstrapRelay UDP send failed")
+                        }
                     }
+                } catch (_: RejectedExecutionException) {
+                    // Pool saturated — drop the query (UDP clients retry);
+                    // must not spin the receive loop logging an error per packet.
+                    if (running.get()) Timber.d("SocksDnsBootstrapRelay UDP overload — query dropped")
                 }
             } catch (error: Exception) {
                 if (running.get()) {
@@ -567,6 +575,7 @@ class SocksDnsBootstrapRelay(
         const val DEFAULT_DOH_PORT = 443
         const val DEFAULT_DOH_PATH = "/dns-query"
         private const val WORKERS = 4
+        private const val WORK_QUEUE_CAPACITY = 32
         private val DNS_MESSAGE_MEDIA = "application/dns-message".toMediaType()
 
         private data class DohEndpoint(
@@ -638,13 +647,25 @@ class SocksDnsBootstrapRelay(
             return qtype == 1 && qclass == 1
         }
 
-        private fun newPool() = Executors.newFixedThreadPool(
-            WORKERS,
-            object : ThreadFactory {
-                private val n = AtomicInteger()
-                override fun newThread(r: Runnable): Thread =
-                    Thread(r, "socks-dns-worker-${n.incrementAndGet()}").apply { isDaemon = true }
-            },
-        )
+        private fun newPool(): ThreadPoolExecutor {
+            // Bounded queue + AbortPolicy (parity with TunDnsMux/SocksTcpRelay):
+            // Executors.newFixedThreadPool's unbounded queue let every UDP
+            // packet/TCP conn enqueue minutes-long Tor/DoH resolves — 4 slow
+            // queries permanently DoS'd DNSCrypt bootstrap. Overload now
+            // drops (UDP: client retries; TCP: caller closes the client).
+            return ThreadPoolExecutor(
+                WORKERS,
+                WORKERS,
+                0L,
+                TimeUnit.MILLISECONDS,
+                ArrayBlockingQueue(WORK_QUEUE_CAPACITY),
+                object : ThreadFactory {
+                    private val n = AtomicInteger()
+                    override fun newThread(r: Runnable): Thread =
+                        Thread(r, "socks-dns-worker-${n.incrementAndGet()}").apply { isDaemon = true }
+                },
+                ThreadPoolExecutor.AbortPolicy(),
+            )
+        }
     }
 }
