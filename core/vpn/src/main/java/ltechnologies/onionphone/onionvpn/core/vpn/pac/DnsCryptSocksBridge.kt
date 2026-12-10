@@ -58,6 +58,15 @@ class DnsCryptSocksBridge(
      */
     private val pipeSlots = Semaphore(MAX_PIPE_HALF_SLOTS)
     private val uidMissSample = AtomicLong(0)
+    /**
+     * Live client+upstream sockets — closed by [stop] so blocked pipe reads
+     * (soTimeout=0) unblock (interrupt alone cannot). Without this, stop()
+     * leaked the reverse pipe thread + 2 pipe slots per stopped session and
+     * old sessions kept relaying on the captured upstream (data-plane M2).
+     */
+    private val liveSockets = java.util.Collections.newSetFromMap(
+        java.util.concurrent.ConcurrentHashMap<Socket, Boolean>(),
+    )
 
     fun updateUpstream(torSocks: Int, dnsCrypt: Int) {
         torSocksPort.set(torSocks.coerceAtLeast(0))
@@ -96,6 +105,7 @@ class DnsCryptSocksBridge(
             while (!acceptServer.isClosed) {
                 try {
                     val client = acceptServer.accept()
+                    liveSockets.add(client)
                     // Snapshot peer UID at accept time: after pool dequeue (or a
                     // peer disconnect while queued) the /proc entry may be gone
                     // and resolution would miss spuriously. Identity is bound
@@ -105,6 +115,7 @@ class DnsCryptSocksBridge(
                     try {
                         clientExecutor.execute { handleClient(client, clientUid) }
                     } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        liveSockets.remove(client)
                         runCatching { client.close() }
                     }
                 } catch (_: SocketException) {
@@ -136,10 +147,19 @@ class DnsCryptSocksBridge(
             runCatching { t.join(2_000L) }
         }
         acceptThread = null
+        // Close live session sockets first: shutdownNow() interrupts do not
+        // unblock socket reads (pipes run with soTimeout=0), so idle pipe
+        // threads would otherwise linger past teardown holding slots/fds
+        // and relaying on the captured upstream.
+        liveSockets.forEach { runCatching { it.close() } }
+        liveSockets.clear()
         clientExecutor.shutdownNow()
-        runCatching { clientExecutor.awaitTermination(2, TimeUnit.SECONDS) }
         pipeExecutor.shutdownNow()
+        runCatching { clientExecutor.awaitTermination(2, TimeUnit.SECONDS) }
         runCatching { pipeExecutor.awaitTermination(2, TimeUnit.SECONDS) }
+        // Catch any socket registered concurrently with the first sweep.
+        liveSockets.forEach { runCatching { it.close() } }
+        liveSockets.clear()
         Timber.i("PAC SOCKS bridge stopped")
     }
 
@@ -175,6 +195,7 @@ class DnsCryptSocksBridge(
             val output = DataOutputStream(c.getOutputStream())
             var successReplied = false
             var pipeSlotsHeld = false
+            var upstreamSocket: Socket? = null
             try {
                 // Greeting
                 val ver = input.readUnsignedByte()
@@ -329,6 +350,10 @@ class DnsCryptSocksBridge(
                     ).connect(resolvedIp, port)
                 }
 
+                // Track before any further fallible step so stop() can force
+                // the session down even between CONNECT and pipe start.
+                upstreamSocket = remote
+                liveSockets.add(remote)
                 c.soTimeout = 0
                 remote.soTimeout = 0
                 // Success reply MUST be fully written before any pipe thread
@@ -356,6 +381,11 @@ class DnsCryptSocksBridge(
                 if (!successReplied) safeReply(output, REP_GENERAL_FAILURE)
             } finally {
                 if (pipeSlotsHeld) pipeSlots.release(2)
+                liveSockets.remove(c)
+                upstreamSocket?.let { up ->
+                    liveSockets.remove(up)
+                    runCatching { up.close() }
+                }
             }
         }
     }

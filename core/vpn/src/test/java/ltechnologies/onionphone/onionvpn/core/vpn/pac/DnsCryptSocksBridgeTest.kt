@@ -140,4 +140,40 @@ class DnsCryptSocksBridgeTest {
             TimeUnit.MILLISECONDS.sleep(50)
         }
     }
+
+    /**
+     * Data-plane M2: stop() must close live session sockets so blocked
+     * workers unblock (interrupt/shutdownNow cannot interrupt socket reads).
+     * Regression: a client idle after the greeting stayed connected until
+     * the 30s handshake deadline, leaking its worker/slots past teardown.
+     */
+    @Test
+    fun stopClosesLiveClientSockets() {
+        val free = java.net.ServerSocket(0, 1, InetAddress.getByName("127.0.0.1"))
+        val port = free.localPort
+        free.close()
+
+        val underTest = DnsCryptSocksBridge(listenPort = port)
+        underTest.updateUpstream(9_050, 9_051)
+        underTest.start()
+        val sock = Socket("127.0.0.1", port)
+        try {
+            sock.soTimeout = 5_000
+            val out = DataOutputStream(sock.getOutputStream())
+            val inp = DataInputStream(sock.getInputStream())
+            out.write(byteArrayOf(0x05, 0x01, 0x00))
+            out.flush()
+            assertEquals(0x05, inp.readUnsignedByte())
+            assertEquals(0x00, inp.readUnsignedByte())
+            // Client now idle — bridge worker is blocked reading the request
+            // (30s handshake budget). stop() must sever the session now.
+            underTest.stop()
+            sock.soTimeout = 2_000
+            assertEquals(-1, inp.read()) // EOF: server closed the live socket
+        } finally {
+            runCatching { sock.close() }
+            runCatching { underTest.stop() }
+            TimeUnit.MILLISECONDS.sleep(50)
+        }
+    }
 }
