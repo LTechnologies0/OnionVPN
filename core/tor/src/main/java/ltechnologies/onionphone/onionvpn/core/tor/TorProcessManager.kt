@@ -1417,8 +1417,19 @@ class TorProcessManager(
      * Tor SOCKS when [socksPort] is set (preferred under Blocking TUN).
      */
     private fun ensureGeoIpFiles(socksPort: Int? = null) {
-        seedGeoIpAsset(TorConfigWriter.GEOIP_FILE_NAME, GEOIP_URLS, minBytes = 100_000L, socksPort)
-        seedGeoIpAsset(TorConfigWriter.GEOIP6_FILE_NAME, GEOIP6_URLS, minBytes = 50_000L, socksPort)
+        // One shared budget for the whole geoip start step (both files, all
+        // mirrors): the previous 20s connect / 120s-per-read timeouts with
+        // no callTimeout let a slow-drip mirror pin the start pipeline
+        // indefinitely (each read reset the idle timer).
+        val deadlineNs = System.nanoTime() + GEOIP_SEED_BUDGET_MS * 1_000_000L
+        seedGeoIpAsset(
+            TorConfigWriter.GEOIP_FILE_NAME, GEOIP_URLS,
+            minBytes = 100_000L, socksPort, deadlineNs,
+        )
+        seedGeoIpAsset(
+            TorConfigWriter.GEOIP6_FILE_NAME, GEOIP6_URLS,
+            minBytes = 50_000L, socksPort, deadlineNs,
+        )
     }
 
     private fun geoIpFile(): File = File(configDirectory, TorConfigWriter.GEOIP_FILE_NAME)
@@ -1447,6 +1458,7 @@ class TorProcessManager(
         urls: List<String>,
         minBytes: Long,
         socksPort: Int?,
+        deadlineNs: Long,
     ) {
         val dest = File(configDirectory, name)
         if (dest.isFile && dest.length() >= minBytes) return
@@ -1467,7 +1479,7 @@ class TorProcessManager(
             return
         }
         for (url in urls) {
-            val ok = downloadGeoIp(dest, url, minBytes, socksPort)
+            val ok = downloadGeoIp(dest, url, minBytes, socksPort, deadlineNs)
             if (ok) {
                 Timber.i(
                     "GeoIP downloaded: %s (%d bytes) via socks:%d",
@@ -1486,11 +1498,21 @@ class TorProcessManager(
         url: String,
         minBytes: Long,
         socksPort: Int?,
+        deadlineNs: Long,
     ): Boolean {
         // Never clearnet DNS — VPN-excluded UID + Java SOCKS would resolve locally.
         // OkHttp + SOCKS5h + Authenticator (onionmasq/Arti reject empty SOCKS tokens).
         val port = socksPort ?: run {
             Timber.d("GeoIP download refused without Tor SOCKS")
+            return false
+        }
+        // Shared geoip-step deadline: cap every phase by what's left so a
+        // slow-drip mirror cannot outlive the step budget, and give the
+        // CONNECT the full Tor SocksTimeout anchor (was 20s — cold stream
+        // circuits false-failed both mirrors).
+        val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+        if (remainingMs <= 0L) {
+            Timber.d("GeoIP download skipped — seed budget exhausted")
             return false
         }
         val proxy = Proxy(Proxy.Type.SOCKS, InetSocketAddress(TunnelEndpoints.LOOPBACK, port))
@@ -1499,8 +1521,10 @@ class TorProcessManager(
                 val client = OkHttpClient.Builder()
                     .proxy(proxy)
                     .dns(GeoIpTorSocksDns)
-                    .connectTimeout(20, TimeUnit.SECONDS)
-                    .readTimeout(120, TimeUnit.SECONDS)
+                    .connectTimeout(minOf(120_000L, remainingMs), TimeUnit.MILLISECONDS)
+                    .readTimeout(minOf(120_000L, remainingMs), TimeUnit.MILLISECONDS)
+                    .writeTimeout(minOf(45_000L, remainingMs), TimeUnit.MILLISECONDS)
+                    .callTimeout(remainingMs, TimeUnit.MILLISECONDS)
                     .applyTorClientHardening()
                     .build()
                 val request = Request.Builder()
@@ -1577,6 +1601,9 @@ class TorProcessManager(
         private const val NEWNYM_SETTLE_MS = 2_500L
         /** After DisableNetwork=0, wait for SocksPort to accept before unpausing bridges. */
         private const val SOCKS_AFTER_DISABLE_NETWORK_MS = 300L
+
+        /** Overall budget for the whole GeoIP seed step (both files × all mirrors). */
+        private const val GEOIP_SEED_BUDGET_MS = 120_000L
 
         /**
          * SOCKS5h: unresolved host so Tor resolves the name (no local clearnet DNS).
