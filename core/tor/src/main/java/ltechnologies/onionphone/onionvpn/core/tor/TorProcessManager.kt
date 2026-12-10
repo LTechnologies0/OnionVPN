@@ -1149,6 +1149,20 @@ class TorProcessManager(
                 owningControllerPid = android.os.Process.myPid(),
             ),
         )
+        // Torrc audit #2: country constraints are inert while no GeoIP
+        // database is loaded, and entry guards chosen in that window are
+        // long-lived. The shipped asset seed normally prevents this; warn
+        // loudly if it somehow did not (download + live SETCONF later in
+        // the start pipeline still recover the exit side).
+        val hasCountryNodes = listOf(
+            preferences.torEntryNodes, preferences.torExitNodes, preferences.torExcludeNodes,
+        ).any { it.contains('{') }
+        if (hasCountryNodes && !geoIpReady()) {
+            Timber.w(
+                "Country node prefs configured but GeoIP database missing — " +
+                    "country constraints inert until GeoIP download completes",
+            )
+        }
         if (TorBridgeConfig.isConfigured(preferences.torBridges)) {
             val transports = TorBridgeConfig.requiredTransports(preferences.torBridges)
             Timber.i(
@@ -1432,11 +1446,11 @@ class TorProcessManager(
         val deadlineNs = System.nanoTime() + GEOIP_SEED_BUDGET_MS * 1_000_000L
         seedGeoIpAsset(
             TorConfigWriter.GEOIP_FILE_NAME, GEOIP_URLS,
-            minBytes = 100_000L, socksPort, deadlineNs,
+            minBytes = TorConfigWriter.GEOIP_MIN_BYTES, socksPort, deadlineNs,
         )
         seedGeoIpAsset(
             TorConfigWriter.GEOIP6_FILE_NAME, GEOIP6_URLS,
-            minBytes = 50_000L, socksPort, deadlineNs,
+            minBytes = TorConfigWriter.GEOIP6_MIN_BYTES, socksPort, deadlineNs,
         )
     }
 
@@ -1446,7 +1460,8 @@ class TorProcessManager(
     private fun geoIpReady(): Boolean {
         val v4 = geoIpFile()
         val v6 = geoIp6File()
-        return v4.isFile && v4.length() >= 100_000L && v6.isFile && v6.length() >= 50_000L
+        return v4.isFile && v4.length() >= TorConfigWriter.GEOIP_MIN_BYTES &&
+            v6.isFile && v6.length() >= TorConfigWriter.GEOIP6_MIN_BYTES
     }
 
     private fun applyGeoIpIfPresent() {
@@ -1470,11 +1485,30 @@ class TorProcessManager(
     ) {
         val dest = File(configDirectory, name)
         if (dest.isFile && dest.length() >= minBytes) return
+        // Torrc audit #2: seed via temp file + rename (mirrors the download
+        // path) so a killed copy can never leave a partial database at the
+        // destination. Assets ship tor/geoip{,6} from the tor-0.4.9.13 tag
+        // (matching the bundled libtor), making pre-bootstrap country
+        // constraints effective on first run instead of only after the
+        // post-bootstrap download.
         val fromAsset = runCatching {
-            context.assets.open("tor/$name").use { input ->
-                dest.outputStream().use { output -> input.copyTo(output) }
+            val tmp = File(configDirectory, "$name.seed-tmp")
+            try {
+                context.assets.open("tor/$name").use { input ->
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (!tmp.isFile || tmp.length() < minBytes) {
+                    error("asset seed too small: ${tmp.length()}")
+                }
+                if (!tmp.renameTo(dest)) {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                }
+                dest.isFile && dest.length() >= minBytes
+            } catch (e: Exception) {
+                runCatching { tmp.delete() }
+                throw e
             }
-            dest.isFile && dest.length() >= minBytes
         }.getOrDefault(false)
         if (fromAsset) {
             Timber.i("GeoIP seeded from assets: %s (%d bytes)", name, dest.length())

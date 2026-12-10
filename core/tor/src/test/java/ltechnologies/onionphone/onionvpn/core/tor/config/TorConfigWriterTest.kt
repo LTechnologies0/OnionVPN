@@ -178,6 +178,31 @@ class TorConfigWriterTest {
         }
     }
 
+    /** Torrc audit #2: GeoIP lines gated on plausible database sizes. */
+    @Test
+    fun geoIp_sizeGate() {
+        val dir = java.nio.file.Files.createTempDirectory("onionvpn-torrc-geoip").toFile()
+        try {
+            // Tiny/truncated seeds are never emitted.
+            java.io.File(dir, TorConfigWriter.GEOIP_FILE_NAME).writeBytes(ByteArray(12))
+            java.io.File(dir, TorConfigWriter.GEOIP6_FILE_NAME).writeBytes(ByteArray(12))
+            val small = TorConfigWriter.write(dataDirectory = dir.absolutePath)
+            assertFalse(small.contains("GeoIPFile "))
+            assertFalse(small.contains("GeoIPv6File "))
+
+            // Full-size databases are emitted.
+            java.io.File(dir, TorConfigWriter.GEOIP_FILE_NAME)
+                .writeBytes(ByteArray(TorConfigWriter.GEOIP_MIN_BYTES.toInt()))
+            java.io.File(dir, TorConfigWriter.GEOIP6_FILE_NAME)
+                .writeBytes(ByteArray(TorConfigWriter.GEOIP6_MIN_BYTES.toInt()))
+            val full = TorConfigWriter.write(dataDirectory = dir.absolutePath)
+            assertTrue(full.contains("GeoIPFile "))
+            assertTrue(full.contains("GeoIPv6File "))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
     /** Control audit #3: PID ownership emitted only when a PID is supplied. */
     @Test
     fun owningControllerProcess_emittedOnlyWithPid() {

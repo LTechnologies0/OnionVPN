@@ -45,6 +45,14 @@ object TorConfigWriter {
     const val GEOIP6_FILE_NAME = "geoip6"
 
     /**
+     * Minimum plausible sizes for genuine GeoIP databases (torrc audit #2).
+     * The writer only emits GeoIPFile for files at/above these sizes so a
+     * partial/truncated seed can never be handed to Tor as a database.
+     */
+    const val GEOIP_MIN_BYTES = 100_000L
+    const val GEOIP6_MIN_BYTES = 50_000L
+
+    /**
      * Full SOCKS isolation (DestAddr+DestPort) — probes / DNSCrypt only.
      * Apps use [SOCKS_ISOLATION_APPS] to avoid circuit storms.
      */
@@ -168,10 +176,14 @@ object TorConfigWriter {
 
         val geoIp = File(dataDirectory, GEOIP_FILE_NAME)
         val geoIp6 = File(dataDirectory, GEOIP6_FILE_NAME)
-        if (geoIp.isFile && geoIp.length() > 0L) {
+        // Torrc audit #2: size-gate (was length>0) so a partial seed copy
+        // is never emitted as a GeoIP database. Country node prefs are
+        // inert without GeoIP ("No country code works if no GeoIPFile can
+        // be loaded") — the asset seed makes this the rare path.
+        if (geoIp.isFile && geoIp.length() >= GEOIP_MIN_BYTES) {
             appendLine("GeoIPFile ${geoIp.absolutePath}")
         }
-        if (geoIp6.isFile && geoIp6.length() > 0L) {
+        if (geoIp6.isFile && geoIp6.length() >= GEOIP6_MIN_BYTES) {
             appendLine("GeoIPv6File ${geoIp6.absolutePath}")
         }
 
