@@ -82,6 +82,19 @@ class DnsPacketParserTest {
         assertNull(DnsPacketParser.parse(dns, 0, dns.size))
     }
 
+    @Test
+    fun parse_malformedAnswerTail_failsClosedNotPartial() {
+        val query = buildDnsQuery("www.example.com")
+        val response = buildDnsResponse(query, listOf(192, 0, 2, 1))
+        // ANCOUNT claims 2 answers but only one RR is present.
+        val overstated = response.copyOf()
+        overstated[7] = 2
+        assertNull(DnsPacketParser.parse(overstated, 0, overstated.size))
+        // RDATA truncated mid-record.
+        val cut = response.copyOf(response.size - 2)
+        assertNull(DnsPacketParser.parse(cut, 0, cut.size))
+    }
+
     private fun buildDnsQuery(name: String): ByteArray {
         val labels = name.split('.')
         val nameBytes = labels.sumOf { 1 + it.length } + 1

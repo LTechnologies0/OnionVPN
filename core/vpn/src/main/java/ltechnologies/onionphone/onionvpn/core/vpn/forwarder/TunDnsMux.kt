@@ -640,6 +640,13 @@ class TunDnsMux(
 
             val queryLen = length - dnsOffset
             val parsedQuery = DnsPacketParser.parse(packet, dnsOffset, queryLen) ?: return
+            // Outbound TUN DNS must be a QUERY — a QR=1 packet here is a spoofed
+            // or misrouted response; forwarding it upstream would stall a worker
+            // on a 120s match-wait for a reply to a "query" nobody answers.
+            if (parsedQuery.isResponse) {
+                Timber.d("DNS packet with QR=1 on query path — dropped")
+                return
+            }
             val qname = parsedQuery.qname
             val expectId = parsedQuery.queryId
             val route = TorNetPolicy.classifyDnsQuery(qname)

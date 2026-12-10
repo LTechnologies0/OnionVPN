@@ -56,18 +56,21 @@ object DnsPacketParser {
 
         // Always harvest A/AAAA from answers when present — QNAME may be absent/compressed
         // oddly in some resolver replies; callers attribute via pending QNAME or query context.
+        // Fail-closed: ANY malformed answer record rejects the whole message (null) —
+        // returning the harvested prefix let a truncated/forged tail smuggle
+        // partial answers into cache learning and resolver results.
         val answers = ArrayList<String>(minOf(anCount, TorNetPolicy.MAX_DNS_ANSWERS))
         if (isResponse && anCount > 0) {
             val limit = minOf(anCount, TorNetPolicy.MAX_DNS_ANSWERS)
             for (i in 0 until limit) {
-                if (pos >= end) break
-                val nameSkip = readName(dns, offset, pos, end) ?: break
+                if (pos >= end) return null
+                val nameSkip = readName(dns, offset, pos, end) ?: return null
                 pos = nameSkip.second
-                if (pos + 10 > end) break
+                if (pos + 10 > end) return null
                 val type = ((dns[pos].toInt() and 0xff) shl 8) or (dns[pos + 1].toInt() and 0xff)
                 val rdLength = ((dns[pos + 8].toInt() and 0xff) shl 8) or (dns[pos + 9].toInt() and 0xff)
                 pos += 10
-                if (pos + rdLength > end) break
+                if (pos + rdLength > end) return null
                 if (type == TYPE_A && rdLength == 4) {
                     val ip =
                         "${dns[pos].toInt() and 0xff}." +
