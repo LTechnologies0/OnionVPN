@@ -500,7 +500,9 @@ class SocksUidBridge(
                     return null
                 }
             }
-            DnsHostnameCache.put(v4, hostname)
+            // Bounded pin: the stub resolver doesn't surface record TTLs here,
+            // so expire learned pins in 5 min instead of pinning a stale A forever.
+            DnsHostnameCache.put(v4, hostname, ttlMs = 300_000L)
             v4
         } catch (e: Exception) {
             VpnForwarderDebug.socksLog(e) {

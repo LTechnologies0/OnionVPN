@@ -83,6 +83,15 @@ class DnsPacketParserTest {
     }
 
     @Test
+    fun parseResponse_harvestsRecordTtl() {
+        val query = buildDnsQuery("www.example.com")
+        val response = buildDnsResponse(query, listOf(192, 0, 2, 1))
+        val parsed = DnsPacketParser.parse(response, 0, response.size)
+        assertNotNull(parsed)
+        assertEquals(listOf(60L), parsed!!.aRecordTtls)
+    }
+
+    @Test
     fun parse_malformedAnswerTail_failsClosedNotPartial() {
         val query = buildDnsQuery("www.example.com")
         val response = buildDnsResponse(query, listOf(192, 0, 2, 1))

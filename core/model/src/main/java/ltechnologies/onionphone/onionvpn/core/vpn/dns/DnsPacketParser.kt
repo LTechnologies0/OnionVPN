@@ -18,6 +18,8 @@ object DnsPacketParser {
         /** First question QTYPE (1=A, 28=AAAA, …); 0 if no question. */
         val qtype: Int = 0,
         val aRecords: List<String>,
+        /** TTL seconds per [aRecords] entry (parallel list; empty if none captured). */
+        val aRecordTtls: List<Long> = emptyList(),
     )
 
     fun parse(dns: ByteArray, offset: Int, length: Int): ParsedDns? {
@@ -60,6 +62,7 @@ object DnsPacketParser {
         // returning the harvested prefix let a truncated/forged tail smuggle
         // partial answers into cache learning and resolver results.
         val answers = ArrayList<String>(minOf(anCount, TorNetPolicy.MAX_DNS_ANSWERS))
+        val answerTtls = ArrayList<Long>(minOf(anCount, TorNetPolicy.MAX_DNS_ANSWERS))
         if (isResponse && anCount > 0) {
             val limit = minOf(anCount, TorNetPolicy.MAX_DNS_ANSWERS)
             for (i in 0 until limit) {
@@ -68,6 +71,11 @@ object DnsPacketParser {
                 pos = nameSkip.second
                 if (pos + 10 > end) return null
                 val type = ((dns[pos].toInt() and 0xff) shl 8) or (dns[pos + 1].toInt() and 0xff)
+                // CLASS at pos+2..3, TTL (unsigned 32-bit seconds) at pos+4..7.
+                val ttl = ((dns[pos + 4].toLong() and 0xff) shl 24) or
+                    ((dns[pos + 5].toLong() and 0xff) shl 16) or
+                    ((dns[pos + 6].toLong() and 0xff) shl 8) or
+                    (dns[pos + 7].toLong() and 0xff)
                 val rdLength = ((dns[pos + 8].toInt() and 0xff) shl 8) or (dns[pos + 9].toInt() and 0xff)
                 pos += 10
                 if (pos + rdLength > end) return null
@@ -77,20 +85,26 @@ object DnsPacketParser {
                             "${dns[pos + 1].toInt() and 0xff}." +
                             "${dns[pos + 2].toInt() and 0xff}." +
                             "${dns[pos + 3].toInt() and 0xff}"
-                    if (TorNetPolicy.isValidDnsAddressRecord(ip)) answers.add(ip)
+                    if (TorNetPolicy.isValidDnsAddressRecord(ip)) {
+                        answers.add(ip)
+                        answerTtls.add(ttl)
+                    }
                 } else if (type == TYPE_AAAA && rdLength == 16) {
                     runCatching {
                         java.net.InetAddress.getByAddress(
                             dns.copyOfRange(pos, pos + 16),
                         ).hostAddress?.substringBefore('%')
                     }.getOrNull()?.let { addr ->
-                        if (TorNetPolicy.isValidDnsAddressRecord(addr)) answers.add(addr)
+                        if (TorNetPolicy.isValidDnsAddressRecord(addr)) {
+                            answers.add(addr)
+                            answerTtls.add(ttl)
+                        }
                     }
                 }
                 pos += rdLength
             }
         }
-        return ParsedDns(id, isResponse, qname, qtype, answers)
+        return ParsedDns(id, isResponse, qname, qtype, answers, answerTtls)
     }
 
     /**

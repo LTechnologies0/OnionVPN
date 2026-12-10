@@ -35,4 +35,28 @@ class DnsHostnameCacheTest {
             DnsHostnameCache.lookup("10.192.0.50"),
         )
     }
+
+    @Test
+    fun ttlExpiredEntriesEvictedOnRead() {
+        DnsHostnameCache.put("1.2.3.4", "www.example.com", ttlMs = 30L)
+        assertEquals("1.2.3.4", DnsHostnameCache.ipv4ForHostname("www.example.com"))
+        Thread.sleep(80L)
+        assertNull(DnsHostnameCache.ipv4ForHostname("www.example.com"))
+        assertNull(DnsHostnameCache.lookup("1.2.3.4"))
+    }
+
+    @Test
+    fun expiredPinCanBeReplacedByFreshAnswer() {
+        DnsHostnameCache.put("1.2.3.4", "cdn.example.com", ttlMs = 30L)
+        Thread.sleep(80L)
+        DnsHostnameCache.put("5.6.7.8", "cdn.example.com", ttlMs = 60_000L)
+        assertEquals("5.6.7.8", DnsHostnameCache.ipv4ForHostname("cdn.example.com"))
+    }
+
+    @Test
+    fun livePinStillWinsOverLaterAnswer() {
+        DnsHostnameCache.put("1.2.3.4", "cdn.example.com", ttlMs = 60_000L)
+        DnsHostnameCache.put("5.6.7.8", "cdn.example.com", ttlMs = 60_000L)
+        assertEquals("1.2.3.4", DnsHostnameCache.ipv4ForHostname("cdn.example.com"))
+    }
 }

@@ -576,8 +576,8 @@ class TunDnsMux(
             ?: pendingQnames.remove(pendingKey)
             ?: return
         if (pendingKey >= 0) pendingQnames.remove(pendingKey)
-        for (ip in parsed.aRecords) {
-            DnsHostnameCache.put(ip, host)
+        parsed.aRecords.forEachIndexed { idx, ip ->
+            DnsHostnameCache.put(ip, host, ttlMs = parsed.aRecordTtls.getOrNull(idx)?.times(1000L))
         }
     }
 
@@ -807,8 +807,12 @@ class TunDnsMux(
                 queryName.equals(replyName, ignoreCase = true)
             val hostForCache = if (nameBound) queryName ?: replyName else null
             if (hostForCache != null && parsedReply != null && parsedReply.aRecords.isNotEmpty()) {
-                for (ip in parsedReply.aRecords) {
-                    DnsHostnameCache.put(ip, hostForCache)
+                parsedReply.aRecords.forEachIndexed { idx, ip ->
+                    DnsHostnameCache.put(
+                        ip,
+                        hostForCache,
+                        ttlMs = parsedReply.aRecordTtls.getOrNull(idx)?.times(1000L),
+                    )
                 }
             } else if (nameBound) {
                 val clientSport = when (version) {

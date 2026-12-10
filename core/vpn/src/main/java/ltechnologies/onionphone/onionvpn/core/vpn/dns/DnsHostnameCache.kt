@@ -23,8 +23,12 @@ import timber.log.Timber
  * the next DNS answer re-learns the mapping).
  */
 object DnsHostnameCache {
-    private val ipToHost = ConcurrentHashMap<String, String>(512)
-    private val hostToIpv4 = ConcurrentHashMap<String, String>(512)
+    /** [expiresAtMs] == 0 means never expires (explicit pins: Automap allocator). */
+    private data class HostEntry(val host: String, val expiresAtMs: Long)
+    private data class PinEntry(val ip: String, val expiresAtMs: Long)
+
+    private val ipToHost = ConcurrentHashMap<String, HostEntry>(512)
+    private val hostToIpv4 = ConcurrentHashMap<String, PinEntry>(512)
     private val sizeApprox = AtomicInteger(0)
     private val automapApprox = AtomicInteger(0)
     private val automapRefuseSample = AtomicLong(0)
@@ -32,7 +36,13 @@ object DnsHostnameCache {
     /** Test-adjustable cap (same-module tests); production stays [MAX_AUTOMAP_ENTRIES]. */
     internal var maxAutomapEntries: Int = MAX_AUTOMAP_ENTRIES
 
-    fun put(ip: String, hostname: String) {
+    /**
+     * @param ttlMs lifetime for learned mappings (DNS record TTL); null = never
+     * expires (explicit pins). Expired entries are evicted on read, and an
+     * expired clearnet pin may be replaced by a fresher A record — previously
+     * the first A ever learned pinned the hostname forever.
+     */
+    fun put(ip: String, hostname: String, ttlMs: Long? = null) {
         val host = TorNetPolicy.normalizeHostname(hostname)
         if (ip.isBlank() || host.isBlank() || host == "localhost") return
         if (!TorNetPolicy.isValidDnsHostname(host)) return
@@ -46,13 +56,27 @@ object DnsHostnameCache {
             }
             return
         }
-        val previous = ipToHost.put(ip, host)
+        val now = System.currentTimeMillis()
+        val expiresAtMs = when {
+            ttlMs == null -> 0L
+            ttlMs <= 0L -> now // already expired — learning a TTL=0 record pins nothing
+            else -> now + ttlMs.coerceAtMost(MAX_TTL_MS)
+        }
+        val previousEntry = ipToHost.put(ip, HostEntry(host, expiresAtMs))
+        val previous = previousEntry?.host
         if (previous != null && previous != host && TunnelEndpoints.isAutomapVirtual(ip)) {
             FirewallBridge.onAutomapRemap?.invoke(ip, previous, host)
         }
-        // Prefer first IPv4 A for clearnet pin; ignore AAAA / Automap virtuals here.
+        // Prefer first LIVE IPv4 A for clearnet pin; ignore AAAA / Automap
+        // virtuals here. An expired pin may be replaced by a fresh answer.
         if (TunnelEndpoints.parseIpv4Literal(ip) != null && !TunnelEndpoints.isAutomapVirtual(ip)) {
-            hostToIpv4.putIfAbsent(host, ip)
+            val existing = hostToIpv4[host]
+            when {
+                existing == null -> hostToIpv4.putIfAbsent(host, PinEntry(ip, expiresAtMs))
+                isExpired(existing.expiresAtMs, now) ->
+                    hostToIpv4.replace(host, existing, PinEntry(ip, expiresAtMs))
+                else -> Unit // first live pin wins (unchanged semantics)
+            }
         }
         if (previous == null) {
             val n = sizeApprox.incrementAndGet()
@@ -64,14 +88,32 @@ object DnsHostnameCache {
         }
     }
 
-    fun lookup(ip: String): String? = ipToHost[ip]
+    fun lookup(ip: String): String? {
+        val entry = ipToHost[ip] ?: return null
+        if (isExpired(entry.expiresAtMs, System.currentTimeMillis())) {
+            if (ipToHost.remove(ip, entry)) {
+                sizeApprox.decrementAndGet()
+                if (TunnelEndpoints.isAutomapVirtual(ip)) automapApprox.decrementAndGet()
+            }
+            return null
+        }
+        return entry.host
+    }
 
-    /** DNSCrypt A-record for [hostname], if learned. */
+    /** DNSCrypt A-record for [hostname], if learned and not expired. */
     fun ipv4ForHostname(hostname: String): String? {
         val host = TorNetPolicy.normalizeHostname(hostname)
         if (host.isBlank()) return null
-        return hostToIpv4[host]
+        val pin = hostToIpv4[host] ?: return null
+        if (isExpired(pin.expiresAtMs, System.currentTimeMillis())) {
+            hostToIpv4.remove(host, pin)
+            return null
+        }
+        return pin.ip
     }
+
+    private fun isExpired(expiresAtMs: Long, nowMs: Long): Boolean =
+        expiresAtMs != 0L && nowMs >= expiresAtMs
 
     fun clear() {
         ipToHost.clear()
@@ -99,12 +141,12 @@ object DnsHostnameCache {
             scanned++
             val key = it.next()
             if (TunnelEndpoints.isAutomapVirtual(key)) continue
-            val host = ipToHost[key]
+            val entry = ipToHost[key]
             it.remove()
             sizeApprox.decrementAndGet()
-            if (host != null) {
-                val pinned = hostToIpv4[host]
-                if (pinned == key) hostToIpv4.remove(host, key)
+            if (entry != null) {
+                val pinned = hostToIpv4[entry.host]
+                if (pinned?.ip == key) hostToIpv4.remove(entry.host, pinned)
             }
             removed++
         }
@@ -138,6 +180,8 @@ object DnsHostnameCache {
 
     private const val MAX_ENTRIES = 4_096
     private const val TRIM_BUDGET = 256
+    /** Upper bound clamp for record TTLs (10 years) — overflow-proofing now+ttl. */
+    private const val MAX_TTL_MS = 315_576_000_000L
     /** Mirrors [OnionAutomapAllocator] MAX_ALLOCATIONS — Automap memory bound. */
     private const val MAX_AUTOMAP_ENTRIES = 65_536
     private const val MAX_AUTOMAP_SCAN = 4_096
