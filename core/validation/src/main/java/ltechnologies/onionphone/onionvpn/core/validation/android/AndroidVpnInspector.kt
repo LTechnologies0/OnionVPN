@@ -328,7 +328,11 @@ object AndroidVpnInspector {
             it.hostAddress == TunnelEndpoints.VPN_DNS_ADDRESS ||
                 it.hostAddress == TunnelEndpoints.FALLBACK_BLOCKING_DNS
         }
-        return hasAddress || hasDns
+        // AND, not OR: VpnProfileBuilder always sets BOTH (10.8.0.2 address +
+        // mode DNS). Either signal alone also matches foreign VPNs (10.8.0.2 is
+        // the stock OpenVPN client default), which would make validation check
+        // the wrong TUN and mislabel the competing-VPN owner.
+        return hasAddress && hasDns
     }
 
     private fun isVpnTransport(caps: NetworkCapabilities): Boolean =
