@@ -208,7 +208,10 @@ class DomainReputationRepository @Inject constructor(
     private suspend fun downloadMergeAndSwap(): Boolean {
         val transport = buildClient()
         val client = transport.client
-        val expectedProbe = tor.currentProbeSocksPort()
+        // Liveness baseline is the port the CLIENT was built with — reading
+        // currentProbeSocksPort() again here could adopt a newer port the
+        // cached client does not proxy to.
+        val expectedProbe = transport.socksPort
         try {
             var requiredFailures = 0
             var fetched = 0
