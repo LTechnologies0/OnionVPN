@@ -51,6 +51,35 @@ class TorControlProtocolTest {
         assertTrue(body.contains("2 BUILT"))
     }
 
+    /** Control audit #2: body ID 250 must not truncate; dot-stuffing undone. */
+    @Test
+    fun multilineValue_preservesId250AndUnstuffsDots() {
+        val lines = listOf(
+            "250+circuit-status=",
+            "249 BUILT \$AAA~a",
+            "250 EXTENDED \$BBB~b",
+            "251 BUILT \$CCC~c",
+            "..dotted-body-line",
+            ".",
+            "250 OK",
+        )
+        val body = TorControlReplyParser.multilineValue(lines, "circuit-status")
+        assertTrue(body.contains("249 BUILT"))
+        assertTrue(body.contains("250 EXTENDED"))
+        assertTrue(body.contains("251 BUILT"))
+        assertTrue(body.contains(".dotted-body-line"))
+    }
+
+    /** Control audit #2: no substring fallback across different keys. */
+    @Test
+    fun multilineValue_noContainsFallback() {
+        val lines = listOf(
+            "250-status/version/recommended=0.4.8.1",
+            "250 OK",
+        )
+        assertEquals("", TorControlReplyParser.multilineValue(lines, "version"))
+    }
+
     @Test
     fun terminalReply_doesNotMatchCircuitIdsIn500Range() {
         // Regression: naive "5xx " check treated GETINFO body "517 EXTENDED" as control error.

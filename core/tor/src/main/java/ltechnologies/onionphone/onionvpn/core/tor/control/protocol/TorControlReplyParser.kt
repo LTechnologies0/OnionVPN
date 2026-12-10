@@ -24,15 +24,20 @@ internal object TorControlReplyParser {
         }
         val start = replyLines.indexOfFirst { it.startsWith(midPrefix) }
         if (start < 0) {
-            return replyLines.firstOrNull { it.contains("$key=") }
-                ?.substringAfter("$key=")
-                .orEmpty()
+            // Exact-prefix only (control audit #2): the old contains("$key=")
+            // fallback could return a value from a different key's line.
+            return ""
         }
         val out = StringBuilder()
         for (i in start + 1 until replyLines.size) {
             val line = replyLines[i]
-            if (line == "." || line.startsWith("250 ")) break
-            out.appendLine(line)
+            // ONLY "." terminates the block (control audit #2): body lines
+            // are raw data — a circuit/stream entry "250 EXTENDED …" must
+            // not truncate the body (the old `startsWith("250 ")` break
+            // discarded ID 250 and everything after it).
+            if (line == ".") break
+            // CmdData dot-stuffing: a wire line "..foo" is the value ".foo".
+            out.appendLine(if (line.startsWith(".")) line.substring(1) else line)
         }
         return out.toString().trimEnd()
     }
