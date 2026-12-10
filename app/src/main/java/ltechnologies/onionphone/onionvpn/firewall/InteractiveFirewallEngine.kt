@@ -8,6 +8,7 @@ import java.util.ArrayDeque
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.LockSupport
 import javax.inject.Inject
@@ -77,6 +78,9 @@ class InteractiveFirewallEngine @Inject constructor(
     private val rules = AtomicReference<List<FirewallRule>>(emptyList())
 
     private val caches = FirewallVerdictCaches()
+
+    /** Sampled-warning counter for unknown-UID verdict paths (hot path — never log per packet). */
+    private val unknownUidSample = AtomicLong(0)
 
     /** ruleKey → queued or active prompt (dedupe). */
     private val pendingByKey = ConcurrentHashMap<String, QueuedPrompt>()
@@ -248,6 +252,9 @@ class InteractiveFirewallEngine @Inject constructor(
             if (ConnectionOwnerResolver.isValidUid(uid)) {
                 val deny = findRule(uid, info.dstIp, info)
                 if (deny?.verdict == FirewallVerdict.DENY) return FirewallVerdict.DENY
+            } else {
+                // Unknown owner: DENY rules cannot apply — allowed, but never silently.
+                logUnknownUidSampled("udp53", info)
             }
             return FirewallVerdict.ALLOW_TOR
         }
@@ -267,13 +274,18 @@ class InteractiveFirewallEngine @Inject constructor(
         if (uid == ownUid) return FirewallVerdict.ALLOW_TOR
 
         // SYN without owner: Waydroid/WebView often miss getConnectionOwnerUid on first
-        // packets. Fail-open to the configured default (never invent OVPN when down).
+        // packets. Fail-open to the configured Tor default (never invent OVPN when down).
         // Stamp the 5-tuple so mid-flow cannot pick a Tor sticky rule and SoftEther→Tor flip.
         // HEV CONNECT still refuses without a UID stamp (parity with PAC — no uunknown merge).
+        // Via-OVPN default is the exception: OVPN routing is per-UID attribution and the
+        // SoftEther path has NO downstream UID gate (no bridge stamp check), so an
+        // unknown-UID SYN must never fail-open onto it — DENY (app SYN retransmit recovers
+        // once the kernel registers the socket).
         if (info.isTcpSyn && !ConnectionOwnerResolver.isValidUid(uid)) {
+            logUnknownUidSampled("tcpSyn", info)
             val live = when (prefs.firewallDefaultAction) {
                 FirewallDefaultAction.DENY -> FirewallVerdict.DENY
-                FirewallDefaultAction.ALLOW_OVPN -> coerceLiveOvpn(defaultOvpnOrTor(prefs), prefs)
+                FirewallDefaultAction.ALLOW_OVPN -> FirewallVerdict.DENY
                 FirewallDefaultAction.ALLOW,
                 FirewallDefaultAction.ASK,
                 -> FirewallVerdict.ALLOW_TOR
@@ -287,6 +299,7 @@ class InteractiveFirewallEngine @Inject constructor(
         // above). Without it: if OpenVPN-over-Tor is enabled, DENY — inventing Tor would
         // flip a SoftEther flow onto a Tor exit after an unlikely stamp miss.
         if (!ConnectionOwnerResolver.isValidUid(uid) && info.isTcp && !info.isTcpSyn) {
+            logUnknownUidSampled("tcpMidFlow", info)
             return if (prefs.openVpnOverTorEnabled) {
                 FirewallVerdict.DENY
             } else {
@@ -421,6 +434,16 @@ class InteractiveFirewallEngine @Inject constructor(
         // Unknown UID: never merge apps onto a shared IsolateSOCKSAuth token (PAC + HEV).
         // Bridges refuse CONNECT before dial; this is defense-in-depth if they call through.
         if (!ConnectionOwnerResolver.isValidUid(uid)) {
+            val n = unknownUidSample.incrementAndGet()
+            if (n == 1L || n % 256L == 0L) {
+                Timber.w(
+                    "Firewall SOCKS CONNECT unknown UID — DENY (sample #%d plane=%s dest_len=%d port=%d)",
+                    n,
+                    plane,
+                    destHost.length,
+                    destPort,
+                )
+            }
             return FirewallVerdict.DENY
         }
 
@@ -845,6 +868,26 @@ class InteractiveFirewallEngine @Inject constructor(
         )
     }
 
+    /**
+     * Sampled WARN for unknown-UID verdict paths (1st, then every 256th).
+     * These paths fail open/closed by configured default without any rule
+     * attribution — invisible before; now observable without per-packet spam.
+     */
+    private fun logUnknownUidSampled(where: String, info: IpPacketInfo) {
+        val n = unknownUidSample.incrementAndGet()
+        if (n == 1L || n % 256L == 0L) {
+            Timber.w(
+                "Firewall unknown UID at %s (sample #%d dest_len=%d port=%d proto=%d syn=%s)",
+                where,
+                n,
+                info.dstIp.length,
+                info.dstPort,
+                info.protocol,
+                info.isTcpSyn,
+            )
+        }
+    }
+
     private fun findRule(uid: Int, matchDest: String, info: IpPacketInfo): FirewallRule? =
         FirewallRuleMatcher.find(rules.get(), uid, matchDest, info)
 
@@ -1033,10 +1076,6 @@ class InteractiveFirewallEngine @Inject constructor(
         } else {
             v
         }
-
-    /** Default ALLOW_OVPN when data plane is up; otherwise DENY (never Tor exit swap). */
-    private fun defaultOvpnOrTor(prefs: TunnelPreferences): FirewallVerdict =
-        if (ovpnRouteAvailable(prefs)) FirewallVerdict.ALLOW_OVPN else FirewallVerdict.DENY
 
     /**
      * Sticky ALLOW_OVPN rules/cache must still honor live SNAT health — align with

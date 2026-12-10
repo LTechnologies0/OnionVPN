@@ -100,6 +100,7 @@ class TunDnsMux(
     private val torDnsAddress: InetAddress = InetAddress.getByName(torDnsHost)
     private val packetPool = ArrayBlockingQueue<ByteArray>(DNS_QUEUE_CAP)
     private val dnsRejectSample = AtomicLong(0)
+    private val ovpnUnknownUidSample = AtomicLong(0)
 
     private val dnsExecutor = ThreadPoolExecutor(
         DNS_CORE_THREADS,
@@ -215,17 +216,25 @@ class TunDnsMux(
                                             stampTcpUid(buf, n)
                                             writeTorTcp(localHevOut, localAutomapOut, buf, n)
                                         } else {
-                                            val sink = FirewallBridge.ovpnPacketSink
-                                            if (sink != null && FirewallBridge.openVpnOverTorUp &&
-                                                sink.offer(buf, n)
-                                            ) {
-                                                // OK
+                                            // Via-OVPN is per-UID routing with no downstream
+                                            // bridge gate — SYNs require a valid owner UID
+                                            // (defense-in-depth vs engine fail-open paths).
+                                            // Mid-flow/UDP were gated at SYN/engine.
+                                            if (!ovpnSynUidValid(buf, n)) {
+                                                // drop — unattributed OVPN entry refused
                                             } else {
-                                                // Do not mid-flow flip to Tor — same 5-tuple would
-                                                // SYN→Tor then later OVPN after NAT recovers.
-                                                Timber.w(
-                                                    "ALLOW_OVPN drop — OVPN data plane unavailable",
-                                                )
+                                                val sink = FirewallBridge.ovpnPacketSink
+                                                if (sink != null && FirewallBridge.openVpnOverTorUp &&
+                                                    sink.offer(buf, n)
+                                                ) {
+                                                    // OK
+                                                } else {
+                                                    // Do not mid-flow flip to Tor — same 5-tuple would
+                                                    // SYN→Tor then later OVPN after NAT recovers.
+                                                    Timber.w(
+                                                        "ALLOW_OVPN drop — OVPN data plane unavailable",
+                                                    )
+                                                }
                                             }
                                         }
                                     }
@@ -437,6 +446,30 @@ class TunDnsMux(
     private fun isAutomapDestination(buf: ByteArray, n: Int): Boolean {
         val info = IpPacketParser.parse(buf, n) ?: return false
         return TunnelEndpoints.isAutomapVirtual(info.dstIp)
+    }
+
+    /**
+     * Via-OVPN admission for TCP SYNs: owner UID must resolve valid.
+     * Non-SYN packets pass (flow admitted at SYN; UDP gated by engine).
+     * Deliberately does NOT stamp [TcpFlowUidIndex] — an OVPN SYN has no
+     * hev CONNECT to consume it, and a queued stamp would be FIFO-stolen
+     * by a later Tor CONNECT to the same destination.
+     */
+    private fun ovpnSynUidValid(buf: ByteArray, n: Int): Boolean {
+        val info = IpPacketParser.parse(buf, n) ?: return false
+        if (!info.isTcpSyn) return true
+        val uid = ownerResolver.resolveUid(info)
+        if (ConnectionOwnerResolver.isValidUid(uid)) return true
+        val c = ovpnUnknownUidSample.incrementAndGet()
+        if (c == 1L || (c and 0x3F) == 0L) {
+            Timber.w(
+                "ALLOW_OVPN SYN unknown UID — drop (sample #%d dest_len=%d port=%d)",
+                c,
+                info.dstIp.length,
+                info.dstPort,
+            )
+        }
+        return false
     }
 
     /**

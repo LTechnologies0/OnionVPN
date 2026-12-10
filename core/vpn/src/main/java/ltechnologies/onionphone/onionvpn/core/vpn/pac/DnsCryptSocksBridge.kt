@@ -16,6 +16,7 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import ltechnologies.onionphone.onionvpn.core.model.TorNetPolicy
@@ -47,6 +48,7 @@ class DnsCryptSocksBridge(
     private var clientExecutor = newClientExecutor()
     /** Bounded pipe pool — copy tasks must not spawn raw threads or block the client pool unboundedly. */
     private var pipeExecutor = newPipeExecutor()
+    private val uidMissSample = AtomicLong(0)
 
     fun updateUpstream(torSocks: Int, dnsCrypt: Int) {
         torSocksPort.set(torSocks.coerceAtLeast(0))
@@ -219,7 +221,11 @@ class DnsCryptSocksBridge(
                 val clientUid = resolveClientUid(c)
                 if (!ConnectionOwnerResolver.isValidUid(clientUid)) {
                     // Fail-closed: shared IsolateSOCKSAuth "pac" would merge distinct apps.
-                    Timber.v("PAC SOCKS UID miss — refuse CONNECT")
+                    // Sampled WARN (was VERBOSE — invisible in release log exports).
+                    val miss = uidMissSample.incrementAndGet()
+                    if (miss == 1L || miss % 256L == 0L) {
+                        Timber.w("PAC SOCKS UID miss — refuse CONNECT (sample #%d)", miss)
+                    }
                     safeReply(output, REP_NOT_ALLOWED)
                     return
                 }

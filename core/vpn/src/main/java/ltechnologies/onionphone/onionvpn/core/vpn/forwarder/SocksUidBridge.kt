@@ -64,6 +64,7 @@ class SocksUidBridge(
     /** Cap in-flight Tor CONNECT handshakes so cold exits don't pile forever. */
     private val torConnectSlots = Semaphore(MAX_INFLIGHT_CONNECT)
     private val denyLogSample = AtomicLong(0)
+    private val peerFallbackSample = AtomicLong(0)
     private val pipeSlots = Semaphore(MAX_PIPE_HALF_SLOTS)
 
     val isRunning: Boolean get() = running.get()
@@ -323,6 +324,17 @@ class SocksUidBridge(
         val peer = ownerResolver.resolveAcceptedClientUid(client)
         if (ConnectionOwnerResolver.isValidUid(peer)) {
             return peer == Process.myUid()
+        }
+        // UID-miss fallback (Waydroid): loopback listen + hev session secret
+        // below are the remaining gates. Never silent — sampled WARN.
+        val c = peerFallbackSample.incrementAndGet()
+        if (c == 1L || c % 256L == 0L) {
+            Timber.w(
+                "SocksUidBridge peer UID miss — loopback fallback (sample #%d sdk=%d loopback=%s)",
+                c,
+                Build.VERSION.SDK_INT,
+                client.inetAddress?.isLoopbackAddress == true,
+            )
         }
         return client.inetAddress?.isLoopbackAddress == true ||
             Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
