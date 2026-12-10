@@ -97,6 +97,56 @@ class TorControlProtocolTest {
         assertTrue(!TorControlReplyParser.isTerminalReplyLine("250-circuit-status="))
     }
 
+    /** Audit #16: mixed-status replies must be detected whole. */
+    @Test
+    fun firstInconsistentReplyLine_mixedStatus() {
+        // 552 mid-line under 250 OK -> deviating line reported.
+        assertEquals(
+            "552-foo: No such key",
+            TorControlReplyParser.firstInconsistentReplyLine(
+                listOf("250-version=1", "552-foo: No such key", "250 OK"),
+            ),
+        )
+        // 251 mid under 250 terminal -> inconsistent (spec: uniform codes).
+        assertEquals(
+            "251-foo",
+            TorControlReplyParser.firstInconsistentReplyLine(listOf("251-foo", "250 OK")),
+        )
+        // Uniform success -> null.
+        assertEquals(
+            null,
+            TorControlReplyParser.firstInconsistentReplyLine(
+                listOf("250-version=1", "250-foo=2", "250 OK"),
+            ),
+        )
+        // Uniform error -> null here; transport fails on the terminal itself.
+        assertEquals(
+            null,
+            TorControlReplyParser.firstInconsistentReplyLine(
+                listOf("552-foo", "552 Unrecognized"),
+            ),
+        )
+        // Data-block bodies are payload, never status lines (517/585 ids).
+        assertEquals(
+            null,
+            TorControlReplyParser.firstInconsistentReplyLine(
+                listOf(
+                    "250+circuit-status=",
+                    "517 EXTENDED foo",
+                    "552 looks-like-an-error",
+                    ".",
+                    "250 OK",
+                ),
+            ),
+        )
+        // Single-line replies are uniform by construction.
+        assertEquals(
+            null,
+            TorControlReplyParser.firstInconsistentReplyLine(listOf("250 OK")),
+        )
+        assertEquals(null, TorControlReplyParser.firstInconsistentReplyLine(emptyList()))
+    }
+
     @Test
     fun multilineValue_preservesIdsIn500Range() {
         val lines = listOf(

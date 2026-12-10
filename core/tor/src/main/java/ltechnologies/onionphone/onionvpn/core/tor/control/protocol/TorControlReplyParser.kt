@@ -68,4 +68,47 @@ internal object TorControlReplyParser {
             line[1] == '5' &&
             line[2] == '0' &&
             line[3] == '+'
+
+    /**
+     * The 3-digit status code of a reply line (`552-…`, `250+…`, `250 …`),
+     * or null when the line has no `NNN[ -+]` shape (audit #16).
+     */
+    fun statusCodeOf(line: String): String? {
+        if (line.length < 4) return null
+        if (!line[0].isDigit() || !line[1].isDigit() || !line[2].isDigit()) return null
+        return when (line[3]) {
+            ' ', '-', '+' -> line.substring(0, 3)
+            else -> null
+        }
+    }
+
+    /**
+     * First line whose status code differs from the terminal line's
+     * (audit #16), or null when the reply is status-uniform.
+     *
+     * Spec §2.1.2: "multiple lines in a single reply … are guaranteed to
+     * share the same status code." A mixed reply (e.g. a `552-` mid-line
+     * for one GETINFO key followed by `250 OK`) MUST fail as a whole —
+     * the old terminal-only check silently dropped the error mid-line
+     * and reported success with partial data. Data-block body lines
+     * (`250+…` … `.`) are skipped: they are payload, not status lines.
+     *
+     * [lines] must be the complete reply INCLUDING the terminal line
+     * (expected code = terminal line's code).
+     */
+    fun firstInconsistentReplyLine(lines: List<String>): String? {
+        val terminal = lines.lastOrNull() ?: return null
+        val expected = statusCodeOf(terminal) ?: return null
+        var inData = false
+        for (line in lines) {
+            if (inData) {
+                if (line == ".") inData = false
+                continue
+            }
+            val code = statusCodeOf(line) ?: continue
+            if (code != expected) return line
+            if (line[3] == '+') inData = true
+        }
+        return null
+    }
 }

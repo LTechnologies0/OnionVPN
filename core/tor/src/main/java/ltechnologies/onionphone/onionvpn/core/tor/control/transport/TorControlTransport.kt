@@ -266,8 +266,20 @@ internal class TorControlTransport(
                             return@synchronized
                         }
                         if (TorControlReplyParser.isTerminalReplyLine(line)) {
-                            if (TorControlReplyParser.isErrorReplyLine(line)) {
-                                replyError = IOException(line)
+                            // Audit #16: a mixed-status reply fails whole.
+                            // A deviating mid-line (e.g. 552- for one key)
+                            // under a 250 OK terminal is an error carrying
+                            // the deviating line; a uniform error terminal
+                            // carries itself. Uniform success stays success.
+                            val inconsistent =
+                                TorControlReplyParser.firstInconsistentReplyLine(buf)
+                            replyError = when {
+                                inconsistent != null &&
+                                    !TorControlReplyParser.isErrorReplyLine(line) ->
+                                    IOException(inconsistent)
+                                TorControlReplyParser.isErrorReplyLine(line) ->
+                                    IOException(line)
+                                else -> null
                             }
                             replyLatch?.countDown()
                             replyLatch = null
