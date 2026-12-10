@@ -66,6 +66,53 @@ class SocksDnsBootstrapRelayTest {
         }
     }
 
+    /**
+     * Data-plane LOW: stop() must join accept/receive threads — a
+     * same-instance restart flips the shared `running` flag back to true,
+     * and un-joined old loops would spin forever on their closed sockets
+     * (extra spinning thread generation per restart).
+     */
+    @Test
+    fun sameInstanceRestartLeavesSingleThreadGeneration() {
+        fun aliveNamed(name: String): Int =
+            Thread.getAllStackTraces().keys.count { it.name == name && it.isAlive }
+
+        val port = freePort()
+        val relay = SocksDnsBootstrapRelay(
+            listenPort = port,
+            socksPort = 1, // unused — native resolver answers
+            bindUdp = true,
+            bindTcp = true,
+            useSocksResolve = false,
+            hostnameResolver = { "203.0.113.10" },
+        )
+        relay.start()
+        try {
+            assertTrue(relay.probeOnceTcp(timeoutMs = 3_000))
+            val baseTcp = aliveNamed("socks-dns-bootstrap-tcp")
+            val baseUdp = aliveNamed("socks-dns-bootstrap-udp")
+            assertTrue("generation-1 threads alive tcp=$baseTcp udp=$baseUdp", baseTcp >= 1 && baseUdp >= 1)
+
+            relay.stop()
+            relay.start() // same instance — must not resurrect gen-1 loops
+            assertTrue(relay.probeOnceTcp(timeoutMs = 3_000))
+
+            // Poll briefly for convergence to the single-generation baseline.
+            val deadline = System.currentTimeMillis() + 2_000L
+            var tcp = aliveNamed("socks-dns-bootstrap-tcp")
+            var udp = aliveNamed("socks-dns-bootstrap-udp")
+            while (System.currentTimeMillis() < deadline && (tcp != baseTcp || udp != baseUdp)) {
+                Thread.sleep(50L)
+                tcp = aliveNamed("socks-dns-bootstrap-tcp")
+                udp = aliveNamed("socks-dns-bootstrap-udp")
+            }
+            assertEquals("tcp thread generations", baseTcp, tcp)
+            assertEquals("udp thread generations", baseUdp, udp)
+        } finally {
+            relay.stop()
+        }
+    }
+
     private fun freePort(): Int {
         java.net.ServerSocket(0).use { return it.localPort }
     }

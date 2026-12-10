@@ -167,8 +167,19 @@ class SocksDnsBootstrapRelay(
         runCatching { tcpServer?.close() }
         udpSocket = null
         tcpServer = null
-        udpThread?.interrupt()
-        tcpThread?.interrupt()
+        // Join accept/receive threads BEFORE any restart can flip `running`
+        // back to true: both loops key off the shared AtomicBoolean, so an
+        // un-joined old thread would wake on running=true and spin forever
+        // on its closed socket after a same-instance restart (LOW). Socket
+        // closes above unblock receive()/accept(), so joins return promptly.
+        udpThread?.let { t ->
+            t.interrupt()
+            runCatching { t.join(2_000L) }
+        }
+        tcpThread?.let { t ->
+            t.interrupt()
+            runCatching { t.join(2_000L) }
+        }
         udpThread = null
         tcpThread = null
         // Close live session sockets first: shutdownNow() interrupts do not
