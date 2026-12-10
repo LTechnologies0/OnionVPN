@@ -544,13 +544,9 @@ class TunnelForegroundService : Service() {
             if (org.torproject.onionmasq.OnionMasq.isInitialized() &&
                 org.torproject.onionmasq.OnionMasq.isRunning()
             ) {
-                val cm = getSystemService(android.net.ConnectivityManager::class.java)
-                val net = cm?.activeNetwork
-                val caps = net?.let { cm.getNetworkCapabilities(it) }
                 // Match ConnectivityHandler.onCapabilitiesChanged (VALIDATED), not INTERNET-only.
-                val online = caps != null &&
-                    caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
-                    !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                // activeNetwork is this VPN while Connected — scan allNetworks instead.
+                val online = hasValidatedNonVpnUplink()
                 runCatching {
                     org.torproject.onionmasq.OnionMasqJni.setInternetConnectivity(online)
                 }.onFailure { Timber.w(it, "onionmasq setInternetConnectivity after net change") }
@@ -1754,12 +1750,20 @@ class TunnelForegroundService : Service() {
         }
     }
 
+    /**
+     * Any validated non-VPN uplink. Scans [android.net.ConnectivityManager.allNetworks]:
+     * `activeNetwork` is the VPN itself while Blocking/Connected is up, so it
+     * could never report the underlying carrier and recovery spun forever.
+     */
     private fun hasValidatedNonVpnUplink(): Boolean {
         val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return false
-        val net = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(net) ?: return false
-        return caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
-            !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+        return cm.allNetworks.any { network ->
+            val caps = cm.getNetworkCapabilities(network) ?: return@any false
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+        }
     }
 
     private suspend fun runStopSequence(userInitiated: Boolean) {

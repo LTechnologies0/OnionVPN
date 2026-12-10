@@ -141,10 +141,21 @@ class OnionmasqTunForwarder(
                 if (OnionMasq.isInitialized()) {
                     val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE)
                         as? android.net.ConnectivityManager
-                    val caps = cm?.activeNetwork?.let { cm.getNetworkCapabilities(it) }
-                    val validated = caps?.hasCapability(
-                        android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED,
-                    ) == true
+                    // activeNetwork is this VPN once established — scan for a
+                    // validated non-VPN carrier instead of reading our own caps.
+                    val validated = cm?.allNetworks?.any { network ->
+                        val caps = cm.getNetworkCapabilities(network) ?: return@any false
+                        caps.hasCapability(
+                            android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET,
+                        ) &&
+                            caps.hasCapability(
+                                android.net.NetworkCapabilities.NET_CAPABILITY_NOT_VPN,
+                            ) &&
+                            caps.hasCapability(
+                                android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED,
+                            ) &&
+                            !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)
+                    } == true
                     runCatching {
                         org.torproject.onionmasq.OnionMasqJni.setInternetConnectivity(validated)
                     }.onFailure { Timber.d(it, "reseed VALIDATED connectivity after register") }

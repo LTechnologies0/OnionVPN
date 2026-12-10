@@ -421,13 +421,22 @@ class OnionVpnService : VpnService() {
         }
     }
 
-    /** Match ConnectivityHandler.onCapabilitiesChanged — VALIDATED, not forced true. */
+    /**
+     * Any validated non-VPN uplink (INTERNET + NOT_VPN + VALIDATED).
+     * Must scan [ConnectivityManager.allNetworks] — `activeNetwork` is the
+     * DEFAULT network, which is this VPN itself once established, so it
+     * would read back our own VALIDATED capability (and never the carrier's).
+     */
     private fun currentValidatedUplink(): Boolean {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return false
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        return cm.allNetworks.any { network ->
+            val caps = cm.getNetworkCapabilities(network) ?: return@any false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) &&
+                !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
     }
 
     /**
