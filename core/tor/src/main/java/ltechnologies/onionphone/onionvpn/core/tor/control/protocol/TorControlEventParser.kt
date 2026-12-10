@@ -39,30 +39,25 @@ internal object TorControlEventParser {
             ?: Regex("""SUMMARY=(\S+)""").find(payload)?.groupValues?.get(1).orEmpty()
         val warning = Regex("""WARNING="([^"]*)"""").find(payload)?.groupValues?.get(1)
         val reason = Regex("""REASON=(\S+)""").find(payload)?.groupValues?.get(1)
-        return TorControlEvent.Bootstrap(progress, tag, summary, warning, reason)
+        // Audit #12: RECOMMENDATION= was parsed by nobody and dropped.
+        val recommendation = Regex("""RECOMMENDATION=(\S+)""").find(payload)?.groupValues?.get(1)
+        return TorControlEvent.Bootstrap(progress, tag, summary, warning, reason, recommendation)
     }
 
     /**
      * Dispatches a single 650 payload into event + status patch.
      */
     fun parseAsyncPayload(payload: String): Result = when {
-        payload.contains("BOOTSTRAP") -> {
-            val boot = parseBootstrapEvent(payload)
-            if (boot == null) {
-                Result()
-            } else {
-                Result(
-                    event = boot,
-                    statusPatch = {
-                        it.copy(
-                            bootstrapProgress = boot.progress,
-                            bootstrapTag = boot.tag,
-                            bootstrapSummary = boot.summary,
-                        )
-                    },
-                )
-            }
-        }
+        // Audit #12: dispatch on the STATUS_* prefix + action token.
+        // The old contains("BOOTSTRAP") gate shadowed typed dispatch —
+        // any STREAM/CIRC/NOTICE payload merely containing the substring
+        // (e.g. target BOOTSTRAP.example.com:443) was dropped instead of
+        // reaching its prefix handler. The bare contains() logic now
+        // lives only in parseBootstrapEvent, used by the GETINFO
+        // status/bootstrap-phase path where that format legitimately
+        // applies.
+        payload.startsWith("STATUS_CLIENT ") -> parseStatusClient(payload)
+        payload.startsWith("STATUS_GENERAL ") -> parseStatus(payload)
         payload.startsWith("CIRC ") || payload.startsWith("CIRC_MINOR ") -> parseCirc(payload)
         payload.startsWith("STREAM ") -> parseStream(payload)
         payload.startsWith("ORCONN ") -> parseOrConn(payload)
@@ -108,6 +103,85 @@ internal object TorControlEventParser {
             Result(TorControlEvent.Notice(sev, payload))
         }
         else -> Result()
+    }
+
+    /**
+     * STATUS_CLIENT (severity action [args], audit #12): BOOTSTRAP keeps
+     * its typed event + status patch (warning folded into the summary
+     * so the UI surface shows Tor's hint); the readiness actions patch
+     * status and also surface as Notice; dangerous/socks warnings and
+     * any future unknown action surface as Notice instead of being
+     * dropped wholesale (spec: controllers MUST tolerate unrecognized
+     * actions — surfacing preserves visibility).
+     */
+    private fun parseStatusClient(payload: String): Result {
+        val action = statusAction(payload)
+        return when (action) {
+            "BOOTSTRAP" -> {
+                val boot = parseBootstrapEvent(payload)
+                if (boot == null) {
+                    Result()
+                } else {
+                    Result(
+                        event = boot,
+                        statusPatch = {
+                            it.copy(
+                                bootstrapProgress = boot.progress,
+                                bootstrapTag = boot.tag,
+                                // Audit #12: do not drop WARNING= — fold
+                                // Tor's human hint into the summary the
+                                // UI displays during bootstrap problems.
+                                bootstrapSummary = withWarning(boot),
+                            )
+                        },
+                    )
+                }
+            }
+            "CIRCUIT_ESTABLISHED" -> Result(
+                event = TorControlEvent.Notice(statusSeverity(payload), payload),
+                statusPatch = { it.copy(circuitEstablished = true) },
+            )
+            "CIRCUIT_NOT_ESTABLISHED" -> Result(
+                event = TorControlEvent.Notice(statusSeverity(payload), payload),
+                statusPatch = { it.copy(circuitEstablished = false) },
+            )
+            "ENOUGH_DIR_INFO" -> Result(
+                event = TorControlEvent.Notice(statusSeverity(payload), payload),
+                statusPatch = { it.copy(enoughDirInfo = true) },
+            )
+            "NOT_ENOUGH_DIR_INFO" -> Result(
+                event = TorControlEvent.Notice(statusSeverity(payload), payload),
+                statusPatch = { it.copy(enoughDirInfo = false) },
+            )
+            else -> Result(TorControlEvent.Notice(statusSeverity(payload), payload))
+        }
+    }
+
+    /** STATUS_GENERAL (CLOCK_JUMPED, DIR_ALL_UNREACHABLE, …): surface as Notice (audit #12). */
+    private fun parseStatus(payload: String): Result =
+        Result(TorControlEvent.Notice(statusSeverity(payload), payload))
+
+    /** Action token of a STATUS_* payload: `STATUS_CLIENT <sev> <action> …`. */
+    private fun statusAction(payload: String): String =
+        payload.substringAfter(' ').substringAfter(' ').substringBefore(' ')
+
+    /** Spec severity word (NOTICE/WARN/ERR), normalized for Notice consumers. */
+    private fun statusSeverity(payload: String): String =
+        when (payload.substringAfter(' ').substringBefore(' ')) {
+            "WARN" -> "WARN"
+            "ERR" -> "ERR"
+            "DEBUG" -> "DEBUG"
+            "INFO" -> "INFO"
+            else -> "NOTICE"
+        }
+
+    private fun withWarning(boot: TorControlEvent.Bootstrap): String {
+        val warning = boot.warning?.takeIf { it.isNotBlank() } ?: return boot.summary
+        return if (boot.summary.isBlank()) {
+            "Warning: $warning"
+        } else {
+            "${boot.summary} Warning: $warning"
+        }
     }
 
     private fun parseCirc(payload: String): Result {

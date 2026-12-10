@@ -13,7 +13,14 @@ object TorControlEventFormatter {
     fun format(event: TorControlEvent): String = redactTorFingerprints(
         when (event) {
             is TorControlEvent.Bootstrap ->
-                "CTRL BOOTSTRAP ${event.progress}% ${event.tag} ${event.summary}"
+                // Audit #12: surface WARNING/REASON/RECOMMENDATION too —
+                // they were parsed (or not) and then dropped here.
+                buildString {
+                    append("CTRL BOOTSTRAP ${event.progress}% ${event.tag} ${event.summary}")
+                    event.warning?.let { append(" warning=").append(it) }
+                    event.reason?.let { append(" reason=").append(it) }
+                    event.recommendation?.let { append(" recommendation=").append(it) }
+                }
             is TorControlEvent.Circuit ->
                 "CTRL CIRC ${event.status} ${event.id} ${event.path} ${event.reason.orEmpty()}".trim()
             is TorControlEvent.Stream ->

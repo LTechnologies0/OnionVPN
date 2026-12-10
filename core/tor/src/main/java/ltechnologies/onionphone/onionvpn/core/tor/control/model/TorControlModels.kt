@@ -108,6 +108,8 @@ sealed interface TorControlEvent {
         val summary: String,
         val warning: String? = null,
         val reason: String? = null,
+        /** RECOMMENDATION= (ignore|warn) on bootstrap problems (audit #12). */
+        val recommendation: String? = null,
     ) : TorControlEvent
 
     /**

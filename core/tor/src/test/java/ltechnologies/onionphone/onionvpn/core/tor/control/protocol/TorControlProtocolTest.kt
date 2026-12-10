@@ -189,6 +189,110 @@ class TorControlProtocolTest {
         assertEquals(4L, st.stabilitySeq)
     }
 
+    /** Audit #12: BOOTSTRAP substring must not shadow typed dispatch. */
+    @Test
+    fun parseAsync_bootstrapSubstringDoesNotShadow() {
+        // STREAM target containing BOOTSTRAP reaches the STREAM handler.
+        val stream = TorControlEventParser.parseAsyncPayload(
+            "STREAM 5 SUCCEEDED 0 BOOTSTRAP.example.com:443 PURPOSE=GENERAL",
+        )
+        assertTrue(stream.event is TorControlEvent.Stream)
+        // NOTICE log containing BOOTSTRAP (no PROGRESS=) is a Notice.
+        val notice = TorControlEventParser.parseAsyncPayload(
+            "NOTICE BOOTSTRAP subsystem restarted by hand",
+        )
+        assertTrue(notice.event is TorControlEvent.Notice)
+        // CIRC path containing the substring likewise.
+        val circ = TorControlEventParser.parseAsyncPayload(
+            "CIRC 7 EXTENDED \$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA~BOOTSTRAPY PURPOSE=GENERAL",
+        )
+        assertTrue(circ.event is TorControlEvent.Circuit)
+    }
+
+    /** Audit #12: STATUS_CLIENT readiness actions patch status + surface. */
+    @Test
+    fun parseAsync_statusClientReadinessPatches() {
+        val base = TorControlStatus()
+        val est = TorControlEventParser.parseAsyncPayload(
+            "STATUS_CLIENT NOTICE CIRCUIT_ESTABLISHED",
+        )
+        assertTrue(est.event is TorControlEvent.Notice)
+        assertEquals(true, est.statusPatch(base).circuitEstablished)
+
+        val notEst = TorControlEventParser.parseAsyncPayload(
+            "STATUS_CLIENT NOTICE CIRCUIT_NOT_ESTABLISHED REASON=DIR_ALL_UNREACHABLE",
+        )
+        assertEquals(false, notEst.statusPatch(base.copy(circuitEstablished = true)).circuitEstablished)
+
+        val enough = TorControlEventParser.parseAsyncPayload(
+            "STATUS_CLIENT NOTICE ENOUGH_DIR_INFO",
+        )
+        assertEquals(true, enough.statusPatch(base).enoughDirInfo)
+
+        val notEnough = TorControlEventParser.parseAsyncPayload(
+            "STATUS_CLIENT NOTICE NOT_ENOUGH_DIR_INFO",
+        )
+        assertEquals(false, notEnough.statusPatch(base.copy(enoughDirInfo = true)).enoughDirInfo)
+    }
+
+    /** Audit #12: dangerous/socks + general + unknown actions surface as Notice. */
+    @Test
+    fun parseAsync_statusWarningsSurfaceAsNotice() {
+        val port = TorControlEventParser.parseAsyncPayload(
+            "STATUS_CLIENT WARN DANGEROUS_PORT PORT=25 RESULT=\"REJECT\"",
+        )
+        val portEv = port.event as TorControlEvent.Notice
+        assertEquals("WARN", portEv.severity)
+
+        val socks = TorControlEventParser.parseAsyncPayload(
+            "STATUS_CLIENT WARN DANGEROUS_SOCKS PROTOCOL=\"SOCKS5\" ADDRESS=1.2.3.4:443",
+        )
+        assertEquals("WARN", (socks.event as TorControlEvent.Notice).severity)
+
+        val badHost = TorControlEventParser.parseAsyncPayload(
+            "STATUS_CLIENT WARN SOCKS_BAD_HOSTNAME HOSTNAME=\"bad host\"",
+        )
+        assertEquals("WARN", (badHost.event as TorControlEvent.Notice).severity)
+
+        val unreachable = TorControlEventParser.parseAsyncPayload(
+            "STATUS_GENERAL WARN DIR_ALL_UNREACHABLE",
+        )
+        assertEquals("WARN", (unreachable.event as TorControlEvent.Notice).severity)
+
+        val clock = TorControlEventParser.parseAsyncPayload(
+            "STATUS_GENERAL NOTICE CLOCK_JUMPED TIME=3600",
+        )
+        assertEquals("NOTICE", (clock.event as TorControlEvent.Notice).severity)
+
+        // Unknown future actions are tolerated as Notice, not dropped.
+        val future = TorControlEventParser.parseAsyncPayload(
+            "STATUS_CLIENT NOTICE SOME_FUTURE_ACTION FOO=bar",
+        )
+        assertTrue(future.event is TorControlEvent.Notice)
+    }
+
+    /** Audit #12: BOOTSTRAP warning fields survive event + patch + formatter. */
+    @Test
+    fun parseAsync_bootstrapWarningFieldsPreserved() {
+        val payload = "STATUS_CLIENT WARN BOOTSTRAP PROGRESS=10 TAG=conn SUMMARY=\"Connecting to a directory server\" " +
+            "WARNING=\"Connection refused\" REASON=CONNECTREFUSED COUNT=3 RECOMMENDATION=warn"
+        val parsed = TorControlEventParser.parseAsyncPayload(payload)
+        val boot = parsed.event as TorControlEvent.Bootstrap
+        assertEquals(10, boot.progress)
+        assertEquals("Connection refused", boot.warning)
+        assertEquals("CONNECTREFUSED", boot.reason)
+        assertEquals("warn", boot.recommendation)
+        val patched = parsed.statusPatch(TorControlStatus())
+        assertEquals(10, patched.bootstrapProgress)
+        assertTrue(patched.bootstrapSummary.contains("Connecting to a directory server"))
+        assertTrue(patched.bootstrapSummary.contains("Warning: Connection refused"))
+        val formatted = ltechnologies.onionphone.onionvpn.core.tor.control.TorControlEventFormatter
+            .format(boot)
+        assertTrue(formatted.contains("warning=Connection refused"))
+        assertTrue(formatted.contains("reason=CONNECTREFUSED"))
+        assertTrue(formatted.contains("recommendation=warn"))
+    }
+
     /** Audit #10: NONE-action reasons never bump seq or overwrite fields. */
     @Test
     fun stabilitySeq_noneSignalsPreserve() {
