@@ -4,6 +4,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -45,6 +46,45 @@ class SocksJavaProxyAuthTest {
             "outer"
         }
         assertEquals("outer", outer)
+    }
+
+    @Test
+    fun threadScopedDispatchWinsWhenRolePortsCollapse() {
+        // Onionmasq plane: probe + dnscrypt roles share ONE sidecar port.
+        // Main thread registers first (probe), another thread registers
+        // second (dnscrypt) on the same port and blocks inside. Port-LIFO
+        // would hand main the dnscrypt creds; thread-scope must hand main
+        // its own.
+        val executor = Executors.newSingleThreadExecutor()
+        try {
+            SocksJavaProxyAuth.withCredentials("probeUser", "probePass", 9201) {
+                val otherInside = CountDownLatch(1)
+                val releaseOther = CountDownLatch(1)
+                val other = executor.submit<Unit> {
+                    SocksJavaProxyAuth.withCredentials("dnsUser", "dnsPass", 9201) {
+                        otherInside.countDown()
+                        releaseOther.await(10, TimeUnit.SECONDS)
+                    }
+                }
+                assertTrue(otherInside.await(5, TimeUnit.SECONDS))
+                val seen = SocksJavaProxyAuth.credentialsFor(9201, "SOCKS5")
+                assertEquals("probeUser", seen?.userName)
+                releaseOther.countDown()
+                other.get(5, TimeUnit.SECONDS)
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun credentialsForRejectsNonSocksAndUnknown() {
+        SocksJavaProxyAuth.withCredentials("u", "p", 9202) {
+            assertEquals("u", SocksJavaProxyAuth.credentialsFor(9202, "SOCKS5")?.userName)
+            assertNull(SocksJavaProxyAuth.credentialsFor(9202, "HTTP"))
+            assertNull(SocksJavaProxyAuth.credentialsFor(9202, null))
+        }
+        assertNull(SocksJavaProxyAuth.credentialsFor(9202, "SOCKS5"))
     }
 
     @Test

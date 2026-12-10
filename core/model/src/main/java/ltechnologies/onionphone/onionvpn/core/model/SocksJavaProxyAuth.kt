@@ -11,16 +11,22 @@ import java.net.PasswordAuthentication
  * (see ExitIpValidator 0.3.53, TorPathValidator Socks5Client).
  *
  * [Authenticator] is process-global, so a single dispatching instance is
- * installed while any registration is live, keyed by the SOCKS proxy port
- * ([Authenticator.getRequestingPort]). The previous design held a lock for
- * the WHOLE caller block, serializing every SOCKS-auth transfer in the
+ * installed while any registration is live. The previous design held a lock
+ * for the WHOLE caller block, serializing every SOCKS-auth transfer in the
  * process (a multi-minute DomainReputation/GeoIP download blocked exit-IP
  * validation, Moat fetches, bootstrap DoH, …). Registrations are now
  * refcounted and the lock only guards the registry map.
  *
- * Credentials are role-deterministic per port (probe port → probe tokens,
- * bootstrap port → DNSCrypt tokens), so per-port dispatch is unambiguous;
- * same-port registrations stack LIFO for nesting safety.
+ * Dispatch order:
+ * 1. Thread-scoped registration — every caller uses synchronous
+ *    `execute()`, so the SOCKS handshake runs on the registering thread
+ *    and sees exactly its own credentials. This keeps roles separated on
+ *    the onionmasq plane, where all role ports collapse onto the single
+ *    sidecar port (port-keyed dispatch alone is ambiguous there) and
+ *    whenever one port transiently carries two roles.
+ * 2. Port registry ([Authenticator.getRequestingPort]) LIFO stack.
+ * 3. Single-live-registration fallback (some stacks report an odd
+ *    requesting port; with one registration it is unambiguous anyway).
  */
 object SocksJavaProxyAuth {
     private val lock = Any()
@@ -34,19 +40,27 @@ object SocksJavaProxyAuth {
     /** SOCKS proxy port → registration stack (last = most recently registered). */
     private val byPort = mutableMapOf<Int, MutableList<Registration>>()
 
+    /** Per-thread registration stack (sync execute() authenticates on this thread). */
+    private val threadLocalStack = ThreadLocal<MutableList<Registration>>()
+
     private val dispatcher = object : Authenticator() {
-        override fun getPasswordAuthentication(): PasswordAuthentication? {
-            val proto = requestingProtocol ?: return null
-            if (!proto.startsWith("SOCKS", ignoreCase = true)) return null
-            val reg = synchronized(lock) {
-                byPort[requestingPort]?.lastOrNull()
-                    // Fallback: some stacks report a requesting port that is
-                    // not the proxy port; with a single live registration it
-                    // is unambiguous anyway (same exposure as the old design).
-                    ?: if (byPort.size == 1) byPort.values.single().lastOrNull() else null
-            } ?: return null
+        override fun getPasswordAuthentication(): PasswordAuthentication? =
+            credentialsFor(requestingPort, requestingProtocol)
+    }
+
+    /** Visible for testing: the dispatcher's resolution order without an Authenticator instance. */
+    internal fun credentialsFor(requestingPort: Int, protocol: String?): PasswordAuthentication? {
+        if (protocol == null || !protocol.startsWith("SOCKS", ignoreCase = true)) return null
+        // 1. Thread-scoped (correct even when role ports collapse onto one).
+        threadLocalStack.get()?.lastOrNull()?.let { reg ->
             return PasswordAuthentication(reg.user, reg.pass.toCharArray())
         }
+        // 2. Port registry; 3. single-live-registration fallback.
+        val reg = synchronized(lock) {
+            byPort[requestingPort]?.lastOrNull()
+                ?: if (byPort.size == 1) byPort.values.single().lastOrNull() else null
+        } ?: return null
+        return PasswordAuthentication(reg.user, reg.pass.toCharArray())
     }
 
     fun <T> withCredentials(user: String, pass: String, socksPort: Int, block: () -> T): T {
@@ -62,9 +76,16 @@ object SocksJavaProxyAuth {
                 ?.also { it.refs++ }
                 ?: Registration(user, pass, refs = 1).also { stack.add(it) }
         }
+        // Thread-scoped registration for sync execute() on this thread.
+        val localStack = threadLocalStack.get() ?: mutableListOf<Registration>().also {
+            threadLocalStack.set(it)
+        }
+        localStack.add(registration)
         try {
             return block()
         } finally {
+            localStack.remove(registration)
+            if (localStack.isEmpty()) threadLocalStack.remove()
             synchronized(lock) {
                 registration.refs--
                 if (registration.refs <= 0) {
