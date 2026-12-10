@@ -600,6 +600,18 @@ class SocksUidBridge(
             runCatching { client.close() }
             runCatching { upstream.close() }
         }
+        // Half-close semantics: EOF/error in one direction only FINs the peer
+        // and bounds the reverse direction with an idle drain timeout. Both
+        // sockets are closed after BOTH directions finish — closing on first
+        // EOF discarded in-flight response bytes after a client half-close.
+        val directionsRemaining = AtomicInteger(2)
+        fun finishDirection(peer: Socket) {
+            runCatching { peer.shutdownOutput() }
+            runCatching { peer.soTimeout = HALF_CLOSE_DRAIN_MS }
+            if (directionsRemaining.decrementAndGet() == 0) {
+                closeBoth()
+            }
+        }
         val pipeStartedAt = System.nanoTime()
         var submitted = 0
         try {
@@ -612,10 +624,9 @@ class SocksUidBridge(
                         label = "c→t",
                         startedAtNs = pipeStartedAt,
                     )
-                    runCatching { upstream.shutdownOutput() }
                 } catch (_: Exception) {
                 } finally {
-                    closeBoth()
+                    finishDirection(upstream)
                     pipeSlots.release()
                 }
             }
@@ -628,10 +639,9 @@ class SocksUidBridge(
                         label = "t→c",
                         startedAtNs = pipeStartedAt,
                     )
-                    runCatching { client.shutdownOutput() }
                 } catch (_: Exception) {
                 } finally {
-                    closeBoth()
+                    finishDirection(client)
                     pipeSlots.release()
                 }
             }
@@ -713,6 +723,8 @@ class SocksUidBridge(
         private const val DNS_REWRITE_RETRY = 24
         private const val DNS_REWRITE_PARK_NS = 5_000_000L // 5ms × 24 ≈ 120ms
         private const val PIPE_BUF = 64 * 1024
+        /** Idle bound for the reverse direction after the peer half-closes. */
+        private const val HALF_CLOSE_DRAIN_MS = 30_000
         private const val MAX_INFLIGHT_CONNECT = 96
         /** One thread per pipe half; Speedtest download alone can want 8–16×2 streams. */
         private const val MAX_PIPE_THREADS = 256
