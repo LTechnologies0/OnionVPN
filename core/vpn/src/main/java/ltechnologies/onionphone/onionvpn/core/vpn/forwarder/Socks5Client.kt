@@ -90,6 +90,16 @@ class Socks5Client(
     }
 
     private fun openAuthedSocket(): Socket {
+        // Validate credentials BEFORE connecting — a blank/oversized credential
+        // must never waste a Tor connection or leak the connected socket.
+        require(username.isNotBlank() && password.isNotBlank()) {
+            "SOCKS5 username/password required for IsolateSOCKSAuth"
+        }
+        val userBytes = username.toByteArray(StandardCharsets.UTF_8)
+        val passBytes = password.toByteArray(StandardCharsets.UTF_8)
+        require(userBytes.size in 1..255 && passBytes.size in 1..255) {
+            "SOCKS5 credentials must be 1..255 bytes (RFC 1929)"
+        }
         val socket = Socket()
         val protectFn = protect
         if (protectFn == null && !isLoopback(proxyHost)) {
@@ -107,9 +117,6 @@ class Socks5Client(
         val input = DataInputStream(socket.getInputStream())
         val output = DataOutputStream(socket.getOutputStream())
 
-        require(username.isNotBlank() && password.isNotBlank()) {
-            "SOCKS5 username/password required for IsolateSOCKSAuth"
-        }
         try {
             output.write(byteArrayOf(0x05, 0x01, 0x02))
             output.flush()
@@ -119,11 +126,6 @@ class Socks5Client(
                 throw IOException("SOCKS5 auth method rejected ver=$ver method=$method")
             }
 
-            val userBytes = username.toByteArray(StandardCharsets.UTF_8)
-            val passBytes = password.toByteArray(StandardCharsets.UTF_8)
-            if (userBytes.size > 255 || passBytes.size > 255) {
-                throw IOException("SOCKS5 credentials too long")
-            }
             output.writeByte(0x01)
             output.writeByte(userBytes.size)
             output.write(userBytes)
