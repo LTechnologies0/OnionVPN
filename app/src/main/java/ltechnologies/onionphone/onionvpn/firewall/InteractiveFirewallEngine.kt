@@ -291,7 +291,11 @@ class InteractiveFirewallEngine @Inject constructor(
                 -> FirewallVerdict.ALLOW_TOR
             }
             if (live != FirewallVerdict.DENY) {
-                caches.rememberFlow(tupleKey, live)
+                // Destination-indexed by dstIp (M4): the standard matchDest
+                // keying — rule-drop and Automap-remap invalidation must be
+                // able to evict this fail-open stamp, or it sticks for the
+                // flow's life after the user adds a DENY rule for the dest.
+                caches.rememberFlow(tupleKey, live, info.dstIp)
             }
             return live
         }

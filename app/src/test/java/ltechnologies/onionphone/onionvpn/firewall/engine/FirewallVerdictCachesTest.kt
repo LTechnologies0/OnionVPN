@@ -47,6 +47,15 @@ class FirewallVerdictCachesTest {
         assertEquals(1, caches.destIndexEntryCounts().first)
     }
 
+    /** M4: a tuple-only stamp indexed by dstIp is evictable by dest invalidation. */
+    @Test
+    fun tupleOnlyStampEvictableByDestination() {
+        caches.rememberFlow(99L, FirewallVerdict.ALLOW_TOR, "93.184.216.34")
+        caches.invalidateDestination("93.184.216.34")
+        assertNull(caches.flowCache[99L])
+        assertEquals(0, caches.destIndexEntryCounts().first)
+    }
+
     /** M3: re-remembering a key under a new dest moves its index membership. */
     @Test
     fun reindexedKeySurvivesOldDestInvalidation() {
