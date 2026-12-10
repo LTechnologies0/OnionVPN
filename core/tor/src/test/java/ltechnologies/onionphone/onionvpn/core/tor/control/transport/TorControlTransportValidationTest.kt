@@ -1,6 +1,7 @@
 package ltechnologies.onionphone.onionvpn.core.tor.control.transport
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -22,6 +23,24 @@ class TorControlTransportValidationTest {
             TorControlTransport.requireSafeCommandLine("SETCONF Bridge=\"obfs4 1.2.3.4:443 AA==\""),
         )
         assertEquals("SIGNAL NEWNYM", TorControlTransport.requireSafeCommandLine("SIGNAL NEWNYM"))
+    }
+
+    /** Audit #7: log/exception keyword must never carry arguments. */
+    @Test
+    fun commandKeywordForLog_stripsArgumentsAndInjection() {
+        assertEquals(
+            "AUTHENTICATE",
+            TorControlTransport.commandKeywordForLog("AUTHENTICATE AB12CD34SECRET"),
+        )
+        assertEquals("GETINFO", TorControlTransport.commandKeywordForLog("GETINFO version"))
+        assertEquals("SIGNAL", TorControlTransport.commandKeywordForLog("SIGNAL NEWNYM"))
+        // Stops at first non-letter: no CRLF log-forging, no digits payload.
+        assertEquals("x", TorControlTransport.commandKeywordForLog("x$cr${lf}SIGNAL SHUTDOWN"))
+        assertEquals("?", TorControlTransport.commandKeywordForLog(""))
+        assertEquals("?", TorControlTransport.commandKeywordForLog("12345 GETINFO"))
+        // Exception-message shape used by transport timeout/interrupt paths.
+        val msg = "control command timeout: ${TorControlTransport.commandKeywordForLog("AUTHENTICATE deadbeefsecret")}"
+        assertFalse(msg.contains("deadbeefsecret"))
     }
 
     @Test

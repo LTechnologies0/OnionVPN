@@ -141,7 +141,9 @@ internal class TorControlTransport(
             } catch (e: InterruptedException) {
                 Thread.currentThread().interrupt()
                 closeQuietly()
-                throw IOException("control command interrupted: $cmd", e)
+                // Keyword only (audit #7): the full line may carry a
+                // credential (AUTHENTICATE <cookie>) that callers log.
+                throw IOException("control command interrupted: ${commandKeywordForLog(cmd)}", e)
             }
             if (!completed) {
                 // The late reply is still coming. Abandoning it here while
@@ -150,7 +152,7 @@ internal class TorControlTransport(
                 // down instead; callers reconnect via
                 // ensureClassicControlConnected (isConnected=false now).
                 closeQuietly()
-                throw IOException("control command timeout: $cmd")
+                throw IOException("control command timeout: ${commandKeywordForLog(cmd)}")
             }
             synchronized(replyLock) {
                 replyError?.let { throw it }
@@ -326,6 +328,17 @@ internal class TorControlTransport(
          * the commands this client sends — quoted values are pre-validated
          * by `TorControlWire.quotedString`.
          */
+        /**
+         * Letter-only leading keyword for exception/log messages (audit
+         * #7). Safe on ANY input (including unvalidated raw commands):
+         * stops at the first non-letter, so neither arguments (cookie
+         * hex, passwords, bridge certs) nor CR/LF log-forging can leak.
+         */
+        internal fun commandKeywordForLog(cmd: String): String {
+            val keyword = cmd.takeWhile { it in 'A'..'Z' || it in 'a'..'z' }.take(32)
+            return keyword.ifEmpty { "?" }
+        }
+
         internal fun requireSafeCommandLine(cmd: String): String {
             if (cmd.isBlank()) {
                 throw IOException("empty control command")

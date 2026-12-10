@@ -280,7 +280,9 @@ internal class TorControlOperations(
     fun rawCommand(cmd: String): Result<List<String>> = runCatching {
         // Audit #6: transport.command() rejects any CR/LF/control/non-ASCII,
         // so a raw command can never smuggle a second wire command.
-        Timber.v("control raw: %s", cmd.take(80))
+        // Audit #7: log the keyword only — arguments may be credentials
+        // (an AUTHENTICATE line fits entirely in the old take(80)).
+        Timber.v("control raw: %s", TorControlTransport.commandKeywordForLog(cmd))
         transport.command(cmd)
     }.onFailure { Timber.w(it, "rawCommand failed") }
 

@@ -78,12 +78,10 @@ class TorControlClient {
         bridgesConfigured: Boolean = false,
     ) {
         disconnect(sendShutdown = false)
-        if (!cookieFile.exists() || cookieFile.length() == 0L) {
-            throw IOException("Cookie file missing: ${cookieFile.absolutePath}")
-        }
-        val cookieHex = cookieFile.readBytes().joinToString("") { b ->
-            "%02X".format(b.toInt() and 0xff)
-        }
+        // Audit #7: spec — cookies are EXACTLY 32 bytes and controllers
+        // MUST NOT use a non-32-byte file (partially-written cookie ->
+        // 515 + Tor closes). readCookieHex awaits a short read briefly.
+        val cookieHex = readCookieHex(cookieFile)
         transport.open(controlSocketPath)
 
         transport.command("AUTHENTICATE $cookieHex")
@@ -420,5 +418,77 @@ class TorControlClient {
         val parsed = TorControlEventParser.parseAsyncPayload(payload)
         _status.update(parsed.statusPatch)
         parsed.event?.let { _events.tryEmit(it) }
+    }
+
+    companion object {
+        /** Control-spec: all authentication cookies are 32 bytes (audit #7). */
+        internal const val AUTH_COOKIE_BYTES = 32
+
+        /** Brief await for Tor to finish writing the cookie file (audit #7). */
+        internal const val COOKIE_READ_AWAIT_MS = 2_000L
+
+        private const val COOKIE_POLL_MS = 25L
+        private const val HEX_DIGITS = "0123456789ABCDEF"
+
+        /**
+         * Hex-encodes a validated 32-byte cookie. Throws without echoing
+         * any contents for any other size (audit #7). Locale-independent
+         * (the old `"%02X".format` depended on the default locale).
+         */
+        internal fun cookieBytesToHex(bytes: ByteArray): String {
+            if (bytes.size != AUTH_COOKIE_BYTES) {
+                throw IOException(
+                    "auth cookie must be $AUTH_COOKIE_BYTES bytes (got ${bytes.size})",
+                )
+            }
+            val out = StringBuilder(AUTH_COOKIE_BYTES * 2)
+            for (b in bytes) {
+                val v = b.toInt() and 0xff
+                out.append(HEX_DIGITS[v ushr 4])
+                out.append(HEX_DIGITS[v and 0x0f])
+            }
+            return out.toString()
+        }
+
+        /**
+         * Reads [cookieFile], briefly awaiting a short (<32-byte) read —
+         * Tor may be mid-write when the socket/cookie readiness probe
+         * first sees the file. Missing/short past the await, or any
+         * oversized file, fails closed (audit #7). [sleeper] is
+         * injectable for tests.
+         */
+        internal fun readCookieHex(
+            cookieFile: File,
+            awaitMs: Long = COOKIE_READ_AWAIT_MS,
+            pollMs: Long = COOKIE_POLL_MS,
+            sleeper: (Long) -> Unit = { Thread.sleep(it) },
+        ): String {
+            val deadlineNs = System.nanoTime() +
+                awaitMs.coerceAtLeast(0L) * 1_000_000L
+            while (true) {
+                val bytes = runCatching {
+                    if (cookieFile.exists()) cookieFile.readBytes() else null
+                }.getOrNull()
+                if (bytes != null && bytes.size == AUTH_COOKIE_BYTES) {
+                    return cookieBytesToHex(bytes)
+                }
+                if (bytes != null && bytes.size > AUTH_COOKIE_BYTES) {
+                    throw IOException(
+                        "auth cookie file invalid size ${bytes.size} " +
+                            "(want $AUTH_COOKIE_BYTES): ${cookieFile.absolutePath}",
+                    )
+                }
+                if (System.nanoTime() >= deadlineNs) {
+                    if (bytes == null) {
+                        throw IOException("Cookie file missing: ${cookieFile.absolutePath}")
+                    }
+                    throw IOException(
+                        "auth cookie file short read ${bytes.size} bytes " +
+                            "(want $AUTH_COOKIE_BYTES): ${cookieFile.absolutePath}",
+                    )
+                }
+                sleeper(pollMs.coerceAtLeast(1L))
+            }
+        }
     }
 }
