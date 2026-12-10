@@ -68,29 +68,43 @@ class TunnelOrchestrator @Inject constructor(
         )
     }
 
+    /**
+     * Command a (possibly not-yet-running) FGS. Plain startService from a
+     * backgrounded app throws IllegalStateException on API 26+ and would crash
+     * the caller; startForegroundService is the legal path and the service
+     * stopSelf()s promptly when the command turns out to be a no-op (Idle).
+     */
+    private fun startCommand(intent: Intent, label: String) {
+        runCatching { context.startForegroundService(intent) }
+            .onFailure { error ->
+                Timber.w(error, "TunnelOrchestrator command start failed label=%s", label)
+            }
+    }
+
     fun stop() {
         Timber.i("TunnelOrchestrator.stop")
-        context.startService(
+        startCommand(
             Intent(context, TunnelForegroundService::class.java).setAction(TunnelForegroundService.ACTION_STOP),
+            label = "stop",
         )
     }
 
     fun newNym() {
         Timber.i("TunnelOrchestrator.newNym")
-        context.startService(
+        startCommand(
             Intent(context, TunnelForegroundService::class.java)
                 .setAction(TunnelForegroundService.ACTION_NEWNYM),
+            label = "newnym",
         )
     }
 
     /** Live SETCONF MaxCircuitDirtiness / NewCircuitPeriod while connected. */
     fun applyCircuitTiming(preferences: TunnelPreferences) {
-        context.startService(
-            Intent(context, TunnelForegroundService::class.java).apply {
-                action = TunnelForegroundService.ACTION_APPLY_CIRCUIT_TIMING
-                putExtra(TunnelForegroundService.EXTRA_TOR_MAX_DIRTINESS, preferences.torMaxCircuitDirtinessSec)
-                putExtra(TunnelForegroundService.EXTRA_TOR_NEW_CIRCUIT, preferences.torNewCircuitPeriodSec)
-            },
-        )
+        val intent = Intent(context, TunnelForegroundService::class.java).apply {
+            action = TunnelForegroundService.ACTION_APPLY_CIRCUIT_TIMING
+            putExtra(TunnelForegroundService.EXTRA_TOR_MAX_DIRTINESS, preferences.torMaxCircuitDirtinessSec)
+            putExtra(TunnelForegroundService.EXTRA_TOR_NEW_CIRCUIT, preferences.torNewCircuitPeriodSec)
+        }
+        startCommand(intent, label = "apply-circuit-timing")
     }
 }

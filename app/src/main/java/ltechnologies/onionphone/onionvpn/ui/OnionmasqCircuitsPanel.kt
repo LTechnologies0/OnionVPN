@@ -77,10 +77,16 @@ fun OnionmasqCircuitsScreen(
                     }
                     // Must go through TunnelForegroundService so SOCKS IsolationTokens
                     // (`dnscrypt-nN` / `u{uid}-nN`) rotate with refreshCircuits().
-                    context.startService(
-                        Intent(context, TunnelForegroundService::class.java)
-                            .setAction(TunnelForegroundService.ACTION_NEWNYM),
-                    )
+                    // startForegroundService (not startService): legal from any
+                    // app state on API 26+; failures are logged, not crashed.
+                    runCatching {
+                        context.startForegroundService(
+                            Intent(context, TunnelForegroundService::class.java)
+                                .setAction(TunnelForegroundService.ACTION_NEWNYM),
+                        )
+                    }.onFailure { error ->
+                        Timber.w(error, "NEWNYM command start failed")
+                    }
                     refreshTick++
                 },
                 icon = Icons.Filled.SwapHoriz,

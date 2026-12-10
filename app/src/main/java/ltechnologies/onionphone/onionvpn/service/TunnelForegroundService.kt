@@ -620,7 +620,15 @@ class TunnelForegroundService : Service() {
             }
             ACTION_STOP -> {
                 val phase = _snapshot.value.phase
-                if (phase == TunnelPhase.Idle || phase == TunnelPhase.Stopping) {
+                if (phase == TunnelPhase.Idle) {
+                    // Bare instance (e.g. created by a startForegroundService STOP
+                    // with no tunnel running): stopSelf() or it lingers as a
+                    // zombie service that never calls startForeground.
+                    Timber.w("Ignoring STOP — phase=%s; stopping self", phase)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                if (phase == TunnelPhase.Stopping) {
                     Timber.w("Ignoring STOP — phase=%s", phase)
                     return START_NOT_STICKY
                 }
@@ -637,6 +645,7 @@ class TunnelForegroundService : Service() {
                 }
                 if (_snapshot.value.phase != TunnelPhase.Connected) {
                     Timber.w("NEWNYM ignored — phase=%s", _snapshot.value.phase)
+                    if (_snapshot.value.phase == TunnelPhase.Idle) stopSelf()
                     return START_STICKY
                 }
                 if (OnionVpnService.vpnDataPlane.value == TunDataPlane.ONIONMASQ) {
@@ -821,6 +830,13 @@ class TunnelForegroundService : Service() {
                 return START_STICKY
             }
             ACTION_APPLY_CIRCUIT_TIMING -> {
+                if (_snapshot.value.phase == TunnelPhase.Idle) {
+                    // Bare instance from a foreground command start — nothing to
+                    // apply to; stopSelf instead of lingering as a zombie FGS.
+                    Timber.i("Circuit timing ignored — phase=Idle; stopping self")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 val dirt = intent.getIntExtra(EXTRA_TOR_MAX_DIRTINESS, preferences.torMaxCircuitDirtinessSec)
                 val period = intent.getIntExtra(EXTRA_TOR_NEW_CIRCUIT, preferences.torNewCircuitPeriodSec)
                 preferences = preferences.copy(
