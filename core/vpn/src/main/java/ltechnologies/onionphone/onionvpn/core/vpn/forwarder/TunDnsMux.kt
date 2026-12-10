@@ -87,7 +87,14 @@ class TunDnsMux(
     private var hevOut: FileOutputStream? = null
     private var automapHevIn: FileInputStream? = null
     private var automapHevOut: FileOutputStream? = null
-    /** Os.dup / PFD.dup owners — FIS/FOS(FileDescriptor) do not close the underlying fd. */
+    /**
+     * Os.dup / PFD.dup owners of the stream fd integers. On Android a
+     * FileInputStream/FileOutputStream built from a FileDescriptor DOES close
+     * the underlying fd (IoBridge.closeAndSignalBlockedThreads) — so the
+     * streams are the sole closers of their dup integers, and these PFD
+     * wrappers are only sealed via detachFd() at stop. Calling close() on
+     * them too would double-close an integer that may already be reused.
+     */
     private val ownedDups = java.util.concurrent.CopyOnWriteArrayList<ParcelFileDescriptor>()
 
     private fun dupOwned(src: ParcelFileDescriptor): FileDescriptor {
@@ -363,9 +370,11 @@ class TunDnsMux(
         tunOut = null
         hevOut = null
         automapHevOut = null
-        // FIS/FOS(FileDescriptor) leave Os/PFD dups open — close owners explicitly.
+        // Streams above already closed their dup integers (and woke blocked
+        // readers); seal the PFD wrappers with detachFd() so their finalizers
+        // cannot double-close a possibly-reused integer.
         for (pfd in ownedDups) {
-            runCatching { pfd.close() }
+            runCatching { pfd.detachFd() }
         }
         ownedDups.clear()
         runCatching { tunFd.close() }

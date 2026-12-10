@@ -423,17 +423,27 @@ internal class OpenVpnTunPump(
 ) {
     private val running = AtomicBoolean(false)
     private var reader: Thread? = null
-    private val out = FileOutputStream(tun.fileDescriptor)
+    // Single-owner fd discipline: in/out each get their OWN dup integer owned
+    // by a stream. Sharing tun.fileDescriptor between the PFD, the writer FOS
+    // and the reader FIS meant stop() closed the same integer up to 3 times —
+    // after reuse, a later close kills an unrelated file. Streams close their
+    // integers (waking the blocked reader); the dup PFD wrappers are sealed
+    // with detachFd(); `tun` itself is closed exactly once, last.
+    private val outPfd = tun.dup()
+    private val inPfd = tun.dup()
+    private val out = FileOutputStream(outPfd.fileDescriptor)
+    @Volatile private var input: FileInputStream? = null
     private val outLock = Any()
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
         reader = thread(name = "onionvpn-ovpn-tun-rd", isDaemon = true) {
-            val input = FileInputStream(tun.fileDescriptor)
+            val localInput = FileInputStream(inPfd.fileDescriptor)
+            input = localInput
             val buf = ByteArray(32767)
             try {
                 while (running.get()) {
-                    val n = input.read(buf)
+                    val n = localInput.read(buf)
                     if (n <= 0) break
                     if (!OvpnIpNat.dnatInbound(buf, n)) continue
                     if (inboundLogBudget.getAndDecrement() > 0) {
@@ -475,9 +485,16 @@ internal class OpenVpnTunPump(
 
     fun stop() {
         running.set(false)
+        // Close the reader stream first — that wakes the blocked read — then
+        // join before sealing the dup PFDs and closing `tun` (exactly once).
+        runCatching { input?.close() }
         reader?.interrupt()
+        runCatching { reader?.join(2_000L) }
         reader = null
+        input = null
         runCatching { out.close() }
+        runCatching { outPfd.detachFd() }
+        runCatching { inPfd.detachFd() }
         runCatching { tun.close() }
     }
 
