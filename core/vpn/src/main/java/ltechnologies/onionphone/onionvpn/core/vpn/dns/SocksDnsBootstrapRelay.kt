@@ -24,6 +24,7 @@ import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSocketFactory
 import ltechnologies.onionphone.onionvpn.core.model.SocksJavaProxyAuth
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
+import ltechnologies.onionphone.onionvpn.core.vpn.forwarder.HandshakeDeadline
 import ltechnologies.onionphone.onionvpn.core.vpn.forwarder.Socks5Client
 import ltechnologies.onionphone.onionvpn.core.model.net.SecureTorHttp.applyTorClientHardening
 import okhttp3.Dns
@@ -291,11 +292,13 @@ class SocksDnsBootstrapRelay(
 
     private fun handleTcpClient(client: Socket) {
         if (!running.get()) return
-        client.soTimeout = 20_000
-        val inp = DataInputStream(client.getInputStream())
         val out = DataOutputStream(client.getOutputStream())
         // DNSCrypt may pipeline one query per connection; serve until EOF / error.
+        // Per-query cumulative read deadline: a fresh HandshakeDeadline per
+        // query bounds length-prefix + payload trickle to 20s total (per-read
+        // SO_TIMEOUT alone re-armed on every byte and pinned the worker).
         while (running.get()) {
+            val inp = DataInputStream(HandshakeDeadline(TCP_QUERY_READ_MS).stream(client))
             val len = try {
                 inp.readUnsignedShort()
             } catch (_: Exception) {
@@ -645,6 +648,8 @@ class SocksDnsBootstrapRelay(
         private const val WORK_QUEUE_CAPACITY = 32
         /** Overall per-query resolve budget — Tor SocksTimeout / DNSCrypt netprobe_timeout anchor. */
         private const val RESOLVE_BUDGET_MS = 120_000L
+        /** Cumulative per-query budget for TCP DNS length+payload reads. */
+        private const val TCP_QUERY_READ_MS = 20_000L
         /** DoH response cap — parity between OkHttp and raw-SSL paths. */
         private const val MAX_DOH_BODY = 4096
         private val DNS_MESSAGE_MEDIA = "application/dns-message".toMediaType()

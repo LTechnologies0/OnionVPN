@@ -188,9 +188,11 @@ class SocksUidBridge(
                 runCatching { client.close() }
                 return
             }
-            client.soTimeout = 15_000
             client.tcpNoDelay = true
-            val input = DataInputStream(client.getInputStream())
+            // Cumulative 15s for greeting+auth+CONNECT reads: SO_TIMEOUT alone
+            // is per-read, so a trickling peer could pin this worker forever.
+            val handshakeDeadline = HandshakeDeadline(CLIENT_HANDSHAKE_MS)
+            val input = DataInputStream(handshakeDeadline.stream(client))
             val output = DataOutputStream(client.getOutputStream())
             var successReplied = false
             try {
@@ -762,6 +764,8 @@ class SocksUidBridge(
         private const val MAX_PIPE_HALF_SLOTS = MAX_PIPE_THREADS
         /** Match C Tor SocksTimeout (120s) — Arti cold circuits regularly exceed 25s. */
         private const val BRIDGE_HANDSHAKE_MS = 120_000
+        /** Cumulative budget for the client greeting/auth/CONNECT reads. */
+        private const val CLIENT_HANDSHAKE_MS = 15_000L
         private val ipv4Scratch = ThreadLocal.withInitial { ByteArray(4) }
         private val replyAddrScratch = ThreadLocal.withInitial { ByteArray(4) }
     }

@@ -23,6 +23,7 @@ import ltechnologies.onionphone.onionvpn.core.model.TorNetPolicy
 import ltechnologies.onionphone.onionvpn.core.vpn.firewall.ConnectionOwnerResolver
 import ltechnologies.onionphone.onionvpn.core.vpn.firewall.FirewallBridge
 import ltechnologies.onionphone.onionvpn.core.vpn.firewall.SocksConnectPlane
+import ltechnologies.onionphone.onionvpn.core.vpn.forwarder.HandshakeDeadline
 import ltechnologies.onionphone.onionvpn.core.vpn.forwarder.Socks5Client
 import timber.log.Timber
 
@@ -158,9 +159,11 @@ class DnsCryptSocksBridge(
 
     private fun handleClient(client: Socket, clientUid: Int) {
         client.use { c ->
-            c.soTimeout = 30_000
             c.tcpNoDelay = true
-            val input = DataInputStream(c.getInputStream())
+            // Cumulative 30s for greeting+request reads (per-read SO_TIMEOUT
+            // alone let a trickling local peer pin a PAC worker indefinitely).
+            val handshakeDeadline = HandshakeDeadline(CLIENT_HANDSHAKE_MS)
+            val input = DataInputStream(handshakeDeadline.stream(c))
             val output = DataOutputStream(c.getOutputStream())
             var successReplied = false
             try {
@@ -481,6 +484,8 @@ class DnsCryptSocksBridge(
     companion object {
         private const val INVALID_UID_FALLBACK = -1
         private const val CMD_CONNECT = 0x01
+        /** Cumulative budget for client greeting+request reads. */
+        private const val CLIENT_HANDSHAKE_MS = 30_000L
         private const val HALF_CLOSE_DRAIN_MS = 30_000
         private const val ATYP_IPV4 = 0x01
         private const val ATYP_DOMAIN = 0x03

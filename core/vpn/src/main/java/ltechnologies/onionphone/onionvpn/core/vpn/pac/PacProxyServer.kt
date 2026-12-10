@@ -14,6 +14,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
+import ltechnologies.onionphone.onionvpn.core.vpn.forwarder.HandshakeDeadline
 import timber.log.Timber
 
 /**
@@ -111,8 +112,12 @@ class PacProxyServer(
 
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
-            sock.soTimeout = 5_000
-            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), StandardCharsets.US_ASCII))
+            // Cumulative 5s for the whole HTTP request read (per-read
+            // SO_TIMEOUT alone let a trickling peer pin a PAC worker).
+            val handshakeDeadline = HandshakeDeadline(REQUEST_READ_MS)
+            val reader = BufferedReader(
+                InputStreamReader(handshakeDeadline.stream(sock), StandardCharsets.US_ASCII),
+            )
             val requestLine = reader.readLine() ?: return
             if (requestLine.length > MAX_REQUEST_LINE) {
                 writePlain(
@@ -224,6 +229,8 @@ class PacProxyServer(
     }
 
     companion object {
+        /** Cumulative budget for reading one PAC HTTP request. */
+        private const val REQUEST_READ_MS = 5_000L
         private const val MAX_REQUEST_LINE = 512
         private const val MAX_HEADER_LINE = 512
         private const val MAX_HEADERS = 32

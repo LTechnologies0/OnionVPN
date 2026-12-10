@@ -144,8 +144,12 @@ class SocksAuthInjectingRelay(
         liveSockets.add(client)
         try {
             client.tcpNoDelay = true
-            client.soTimeout = handshakeTimeoutMs
-            val clientIn = DataInputStream(client.getInputStream())
+            // One cumulative deadline for greeting+auth+CONNECT reads
+            // (per-read SO_TIMEOUT alone let a trickling peer pin a session
+            // worker with a fresh window per byte); the post-auth CONNECT
+            // wait re-caps the phase at 500ms via limitPhase.
+            val handshakeDeadline = HandshakeDeadline(handshakeTimeoutMs.toLong())
+            val clientIn = DataInputStream(handshakeDeadline.stream(client))
             val clientOut = DataOutputStream(client.getOutputStream())
 
             try {
@@ -156,7 +160,7 @@ class SocksAuthInjectingRelay(
                         // (timeout) — only those two classify as a probe.
                         // Protocol errors (RequestRejected) propagate to the
                         // REP reply below instead of being logged "probe ok".
-                        client.soTimeout = POST_AUTH_CONNECT_WAIT_MS
+                        handshakeDeadline.limitPhase(POST_AUTH_CONNECT_WAIT_MS.toLong())
                         val destOrNull = try {
                             readConnectRequest(clientIn)
                         } catch (_: SocketTimeoutException) {
@@ -168,7 +172,7 @@ class SocksAuthInjectingRelay(
                             Timber.d("SocksAuthInjectingRelay[$label] auth probe ok (no CONNECT)")
                             return
                         }
-                        client.soTimeout = handshakeTimeoutMs
+                        handshakeDeadline.resetPhase()
                         serveRequest(client, clientOut, destOrNull, pipe)
                     }
                     Method.NO_AUTH -> {
