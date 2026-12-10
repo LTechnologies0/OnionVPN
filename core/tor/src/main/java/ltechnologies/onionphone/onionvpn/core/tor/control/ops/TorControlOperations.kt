@@ -287,33 +287,51 @@ internal class TorControlOperations(
     }.onFailure { Timber.w(it, "rawCommand failed") }
 
     fun setNodePrefs(entry: String, exit: String, exclude: String): Result<Unit> = runCatching {
-        fun conf(key: String, value: String) {
-            val v = value.trim()
-            if (v.isEmpty()) {
-                transport.command("RESETCONF $key")
-            } else if (v.any { it == '\r' || it == '\n' }) {
-                throw IOException("invalid SETCONF $key value (CRLF)")
-            } else {
-                transport.command("SETCONF $key=${TorControlWire.quotedString(v)}")
-            }
-        }
         Timber.i(
             "SETCONF nodes entryBlank=%s exitBlank=%s excludeBlank=%s",
             entry.isBlank(),
             exit.isBlank(),
             exclude.isBlank(),
         )
-        conf("EntryNodes", entry)
-        conf("ExitNodes", exit)
-        conf("ExcludeNodes", exclude)
-        // Match TorConfigWriter: StrictNodes 1 whenever any constraint is set.
-        val strict = entry.isNotBlank() || exit.isNotBlank() || exclude.isNotBlank()
-        transport.command("SETCONF StrictNodes=${if (strict) 1 else 0}")
+        // Audit #9: ONE all-or-nothing SETCONF for all four keys (spec:
+        // "SETCONF is all-or-nothing"). The previous per-key
+        // RESETCONF/SETCONF sequence applied earlier groups live even
+        // when a later group was rejected, leaving StrictNodes stale
+        // and live config a mix of old/new until restart.
+        transport.command(buildSetNodePrefsCommand(entry, exit, exclude))
         Unit
     }.onFailure { Timber.w(it, "setNodePrefs failed") }
 
     companion object {
         /** Tor enforces ~10s between NEWNYM; pad slightly for clock skew. */
         const val NEWNYM_MIN_INTERVAL_MS = 10_500L
+
+        /**
+         * Single SETCONF for Entry/Exit/ExcludeNodes + StrictNodes
+         * (audit #9). Blank groups use the bare-keyword form, which the
+         * spec defines as "reset to 0 or NULL" — empirically identical
+         * (GETCONF) to RESETCONF-to-default for these list options on
+         * Tor 0.4.9.16, whose defaults are NULL (and matches
+         * TorConfigWriter, which omits blank groups from torrc).
+         * StrictNodes always explicit. Match TorConfigWriter:
+         * StrictNodes 1 whenever any constraint is set.
+         */
+        internal fun buildSetNodePrefsCommand(
+            entry: String,
+            exit: String,
+            exclude: String,
+        ): String {
+            fun term(key: String, value: String): String {
+                val v = value.trim()
+                if (v.isEmpty()) return key
+                if (v.any { it == '\r' || it == '\n' }) {
+                    throw IOException("invalid SETCONF $key value (CRLF)")
+                }
+                return "$key=${TorControlWire.quotedString(v)}"
+            }
+            val strict = entry.isNotBlank() || exit.isNotBlank() || exclude.isNotBlank()
+            return "SETCONF ${term("EntryNodes", entry)} ${term("ExitNodes", exit)} " +
+                "${term("ExcludeNodes", exclude)} StrictNodes=${if (strict) 1 else 0}"
+        }
     }
 }
