@@ -10,7 +10,6 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
-import java.util.concurrent.locks.LockSupport
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlinx.coroutines.CoroutineScope
@@ -900,25 +899,19 @@ class InteractiveFirewallEngine @Inject constructor(
 
     /**
      * Clearnet → packet IP. Automap → `.onion`/`.exit` hostname (IP reuse must not reuse rules).
-     * Brief retry mirrors [SocksUidBridge] Automap wait so DNS→cache races do not silent-DENY SYN.
+     * Single lookup — NEVER parks (data-plane M5): outboundRoute runs on the
+     * single TunDnsMux tun→hev reader thread, and the old 40×5ms retry
+     * stalled ALL apps behind one uncached Automap SYN (~5 pkt/s). Learning
+     * precedes DNS-reply delivery on every path (synth / DNSPort forward /
+     * FakeDNS snoop), so a miss is a residual race — the caller fail-closed
+     * DENYs and the app's own SYN retransmit re-evaluates once learned.
      * @return null when Automap IP has no hostname yet (fail-closed).
      */
     private fun matchDestination(info: IpPacketInfo): String? {
         val ip = info.dstIp
         if (!TunnelEndpoints.isAutomapVirtual(ip)) return ip
-        DnsHostnameCache.lookup(ip)?.let { host ->
-            if (TunnelEndpoints.isOnionLikeHostname(host)) return host
-        }
-        // SYN only: park briefly for TunDnsMux synth / DNSPort Automap cache fill.
-        if (info.isTcpSyn) {
-            repeat(AUTOMAP_HOST_RETRY) {
-                LockSupport.parkNanos(AUTOMAP_HOST_PARK_NS)
-                DnsHostnameCache.lookup(ip)?.let { host ->
-                    if (TunnelEndpoints.isOnionLikeHostname(host)) return host
-                }
-            }
-        }
-        return null
+        val host = DnsHostnameCache.lookup(ip) ?: return null
+        return host.takeIf { TunnelEndpoints.isOnionLikeHostname(it) }
     }
 
     /** Drop ASK queue entries tied to an Automap IP or its old/new hostnames. */
@@ -1143,8 +1136,6 @@ class InteractiveFirewallEngine @Inject constructor(
         private const val JOURNAL_CHANNEL_CAP = 64
         private const val MAX_QUEUE = 64
         /** Match SocksUidBridge Automap wait (~200ms) for DNS→cache races. */
-        private const val AUTOMAP_HOST_RETRY = 40
-        private const val AUTOMAP_HOST_PARK_NS = 5_000_000L
     }
 }
 
