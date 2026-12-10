@@ -217,6 +217,15 @@ class TorProcessManager(
     val torrcFile: File
         get() = File(configDirectory, "torrc")
 
+    /**
+     * Empty app-owned defaults file passed as `--defaults-torrc` at spawn
+     * (torrc audit #6) so any system/packager torrc defaults baked into the
+     * Android libtor build can never seed options behind the generated
+     * torrc's back. Prepared (truncated to empty) before every spawn.
+     */
+    val defaultsTorrcFile: File
+        get() = File(configDirectory, "defaults.torrc")
+
     val controlSocketFile: File
         get() = File(configDirectory, TorConfigWriter.CONTROL_SOCKET_NAME)
 
@@ -1129,12 +1138,63 @@ class TorProcessManager(
 
     /** Step 3: spawn libtor.so -f torrc. */
     private fun spawnTorProcess() {
-        val command = listOf(binaryFile.absolutePath, "-f", torrcFile.absolutePath)
+        prepareEmptyDefaultsTorrc()
+        verifyTorrcConfig()
+        val command = listOf(
+            binaryFile.absolutePath,
+            "--defaults-torrc", defaultsTorrcFile.absolutePath,
+            "-f", torrcFile.absolutePath,
+        )
         process = ProcessBuilder(command)
             .directory(configDirectory)
             .redirectErrorStream(true)
             .start()
         startLogPump(process!!)
+    }
+
+    /** Torrc audit #6: guarantee the --defaults-torrc file exists and is empty. */
+    private fun prepareEmptyDefaultsTorrc() {
+        defaultsTorrcFile.writeText("")
+        check(defaultsTorrcFile.length() == 0L) { "defaults torrc not empty after prepare" }
+    }
+
+    /**
+     * Torrc audit #6: fast-fail preflight. `--verify-config` runs the same
+     * config parse Tor does at spawn (including PT exec existence, which
+     * writeTorrc already checks) but exits immediately — an invalid torrc
+     * otherwise surfaces only as a long control-socket wait timeout at
+     * start. Bounded wait; output captured to a file (no pipe deadlock)
+     * and only its tail is surfaced in the failure (paths only, no secrets).
+     */
+    private fun verifyTorrcConfig() {
+        val outFile = File(configDirectory, "torrc-verify.log")
+        val proc = ProcessBuilder(
+            binaryFile.absolutePath,
+            "--defaults-torrc", defaultsTorrcFile.absolutePath,
+            "--verify-config",
+            "-f", torrcFile.absolutePath,
+        )
+            .directory(configDirectory)
+            .redirectErrorStream(true)
+            .redirectOutput(outFile)
+            .start()
+        val finished = proc.waitFor(TORRC_VERIFY_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        if (!finished) {
+            proc.destroyForcibly()
+            runCatching { proc.waitFor(2, TimeUnit.SECONDS) }
+            outFile.delete()
+            throw IOException("torrc verification timed out after ${TORRC_VERIFY_TIMEOUT_MS}ms")
+        }
+        val exit = proc.exitValue()
+        if (exit != 0) {
+            val tail = runCatching {
+                outFile.readText().lineSequence().map { it.trim() }.filter { it.isNotEmpty() }
+                    .toList().takeLast(4).joinToString(" | ")
+            }.getOrDefault("")
+            outFile.delete()
+            throw IOException("torrc verification failed (exit $exit): $tail")
+        }
+        outFile.delete()
     }
 
     /** Step 2: write torrc from current preferences + ports. */
@@ -1674,6 +1734,9 @@ class TorProcessManager(
 
         /** Overall budget for the whole GeoIP seed step (both files × all mirrors). */
         private const val GEOIP_SEED_BUDGET_MS = 120_000L
+
+        /** Torrc audit #6: bound for the --verify-config preflight. */
+        private const val TORRC_VERIFY_TIMEOUT_MS = 10_000L
 
         /** Storage guard for streamed GeoIP files (legit files are a few MB at most). */
         private const val MAX_GEOIP_BYTES = 32L * 1024 * 1024

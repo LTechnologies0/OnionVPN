@@ -136,6 +136,20 @@ object TorConfigWriter {
         val torrc = buildString {
         appendLine("DataDirectory $dataDirectory")
         appendLine("ClientOnly 1")
+        // Torrc audit #6: explicit spawn-hardening invariants. Spawn passes
+        // --defaults-torrc <empty app-owned file> so no system torrc can
+        // seed options; these pins additionally survive any defaults file
+        // content and cannot be undone by the user fragment (denylisted).
+        // DisableNetwork 0 matches the pipeline: Tor bootstraps at spawn,
+        // SIGNAL ACTIVE after GeoIP application is then a harmless no-op.
+        appendLine("RunAsDaemon 0")
+        appendLine("ORPort 0")
+        appendLine("DirPort 0")
+        appendLine("TestingTorNetwork 0")
+        appendLine("DisableNetwork 0")
+        appendLine("DataDirectoryGroupReadable 0")
+        appendLine("CookieAuthFileGroupReadable 0")
+        appendLine("ControlSocketsGroupWritable 0")
         appendLine("AvoidDiskWrites 1")
         appendLine("DormantCanceledByStartup 1")
         // Idle timeout before Tor goes dormant on its own (battery). Controller can SIGNAL ACTIVE.

@@ -285,6 +285,10 @@ class TorConfigWriterTest {
             "UseBridges 0",
             "__OwningControllerProcess 1234",
             "DisableNetwork 1",
+            "TestingTorNetwork 1",
+            "RunAsDaemon 1",
+            "DataDirectoryGroupReadable 1",
+            "ControlSocketsGroupWritable 1",
             "GeoIPFile /tmp/geoip",
             "ORPort 9001",
             "%include /tmp/evil.torrc",
@@ -303,6 +307,25 @@ class TorConfigWriterTest {
                 dataDirectory = "/tmp/tor",
                 preferences = TunnelPreferences(torrcUserFragment = "SOCKSPort 127.0.0.1:9999"),
             )
+        }
+    }
+
+    /** Torrc audit #6: spawn-hardening pins always emitted. */
+    @Test
+    fun hardeningPins_present() {
+        val torrc = TorConfigWriter.write(dataDirectory = "/tmp/tor")
+        for (pin in listOf(
+            "RunAsDaemon 0",
+            "ORPort 0",
+            "DirPort 0",
+            "TestingTorNetwork 0",
+            "DisableNetwork 0",
+            "DataDirectoryGroupReadable 0",
+            "CookieAuthFileGroupReadable 0",
+            "ControlSocketsGroupWritable 0",
+            "ClientOnly 1",
+        )) {
+            assertTrue("missing pin: $pin", torrc.contains("\n$pin\n") || torrc.startsWith("$pin\n"))
         }
     }
 
