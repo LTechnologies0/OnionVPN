@@ -2,9 +2,6 @@ package ltechnologies.onionphone.onionvpn.core.tor.control
 
 import java.io.File
 import java.io.IOException
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,9 +9,8 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import ltechnologies.onionphone.onionvpn.core.tor.control.catalog.TorControlCatalog
 import ltechnologies.onionphone.onionvpn.core.tor.control.model.TorCircuitInfo
 import ltechnologies.onionphone.onionvpn.core.tor.control.model.TorControlEvent
@@ -50,6 +46,9 @@ class TorControlClient {
     )
     /** Async 650 events (skip BW in log sinks if noisy). */
     val events: SharedFlow<TorControlEvent> = _events.asSharedFlow()
+
+    /** Synchronous RESOLVE waiters (audit #13) — see [ResolveWaiterRegistry]. */
+    private val resolveWaiters = ResolveWaiterRegistry()
 
     private val transport = TorControlTransport(
         onAsyncPayload = ::onAsyncPayload,
@@ -233,35 +232,46 @@ class TorControlClient {
         runCatching { resolveViaAddrMap(hostname, timeoutMs) }
 
     /**
-     * control-spec RESOLVE: answers arrive as ADDRMAP events (preferred), with
-     * address-mappings/cache poll as fallback if the event was missed.
+     * control-spec RESOLVE (audit #13): the per-host waiter is registered
+     * SYNCHRONOUSLY before RESOLVE is sent and driven directly by the
+     * reader thread's ADDRMAP handling — no SharedFlow subscription to
+     * race (the old `events.first{}` collector could miss the event and
+     * then burned the full timeout before ever polling the cache).
+     * The event wait races periodic `address-mappings/cache` polls
+     * ([RESOLVE_CACHE_POLL_MS]) so a missed/overflowed event still
+     * surfaces the answer within one poll interval.
      *
      * Default timeout matches Tor SocksTimeout (120s) — cold Tor circuits can take
      * the full SocksTimeout to build, so RESOLVE must not abort before then.
      */
     private suspend fun resolveViaAddrMap(hostname: String, timeoutMs: Long): String {
         val host = TorControlWire.requireHostname(hostname)
-        return coroutineScope {
-            val waiter = async(Dispatchers.Default) {
-                events.first { ev ->
-                    ev is TorControlEvent.AddrMap &&
-                        ev.address.equals(host, ignoreCase = true)
-                } as TorControlEvent.AddrMap
-            }
+        // Register BEFORE sending: happens-before guarantees the reader
+        // thread's completion path sees this waiter for any ADDRMAP Tor
+        // emits in response.
+        val waiter = resolveWaiters.register(host)
+        try {
             ops.sendResolve(host).getOrThrow()
-            try {
-                withTimeout(timeoutMs) {
-                    val map = waiter.await()
-                    if (map.newAddress.isBlank() || map.newAddress == "<error>") {
-                        throw IOException("RESOLVE failed for $host")
-                    }
-                    map.newAddress
+            val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(0L) * 1_000_000L
+            while (true) {
+                ops.pollResolveMapping(host)?.let { return it }
+                val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) break
+                val map = withTimeoutOrNull(minOf(RESOLVE_CACHE_POLL_MS, remainingMs)) {
+                    waiter.await()
+                } ?: continue
+                if (map.newAddress.isBlank() || map.newAddress == "<error>") {
+                    // Fast-fail preserved, one cache check first in case a
+                    // parallel resolution for this host already succeeded.
+                    ops.pollResolveMapping(host)?.let { return it }
+                    throw IOException("RESOLVE failed for $host")
                 }
-            } catch (timeout: kotlinx.coroutines.TimeoutCancellationException) {
-                waiter.cancel()
-                ops.pollResolveMapping(host)
-                    ?: throw IOException("RESOLVE timeout for $host")
+                return map.newAddress
             }
+            ops.pollResolveMapping(host)?.let { return it }
+            throw IOException("RESOLVE timeout for $host")
+        } finally {
+            resolveWaiters.unregister(host, waiter)
         }
     }
 
@@ -460,6 +470,11 @@ class TorControlClient {
     private fun onAsyncPayload(payload: String) {
         val parsed = TorControlEventParser.parseAsyncPayload(payload)
         _status.update(parsed.statusPatch)
+        // Audit #13: complete RESOLVE waiters synchronously on the reader
+        // thread — registration happened-before the RESOLVE was sent, so
+        // this can never miss a response the way a late SharedFlow
+        // subscription could. Independent of the (droppable) events flow.
+        (parsed.event as? TorControlEvent.AddrMap)?.let { resolveWaiters.completeFor(it) }
         parsed.event?.let { _events.tryEmit(it) }
     }
 
@@ -472,6 +487,9 @@ class TorControlClient {
 
         private const val COOKIE_POLL_MS = 25L
         private const val HEX_DIGITS = "0123456789ABCDEF"
+
+        /** address-mappings/cache poll cadence while racing ADDRMAP (audit #13). */
+        internal const val RESOLVE_CACHE_POLL_MS = 250L
 
         /**
          * Hex-encodes a validated 32-byte cookie. Throws without echoing
