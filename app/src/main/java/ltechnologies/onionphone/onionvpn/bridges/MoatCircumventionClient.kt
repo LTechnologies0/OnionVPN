@@ -275,6 +275,10 @@ object MoatCircumventionClient {
             .readTimeout(120, TimeUnit.SECONDS)
             .writeTimeout(45, TimeUnit.SECONDS)
             .callTimeout(120, TimeUnit.SECONDS)
+            // POSTs: never transparently resubmit after an ambiguous
+            // connection failure (Moat queries are read-only today, but
+            // keep the semantics explicit rather than OkHttp-default).
+            .retryOnConnectionFailure(false)
             .applyTorClientHardening()
             .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress(TunnelEndpoints.LOOPBACK, port)))
             .dns(TorSocksDns)
