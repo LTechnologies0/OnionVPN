@@ -753,13 +753,23 @@ class TunDnsMux(
             // fall back to message/pending parse. DNSCrypt replies can omit/compress QNAME
             // in ways that previously skipped A harvest when gated on response qname.
             val parsedReply = DnsPacketParser.parse(scratch.responseBuf, 0, response.length)
-            val hostForCache = qname?.takeIf { it.isNotEmpty() }
-                ?: parsedReply?.qname?.takeIf { it.isNotEmpty() }
+            val queryName = qname?.takeIf { it.isNotEmpty() }
+            val replyName = parsedReply?.qname?.takeIf { it.isNotEmpty() }
+            // Bind learned mappings to the response's own QNAME: only attribute
+            // A-records to the query name when the response echoes that same
+            // name (case-insensitive). A spoofed/misbehaving upstream matching
+            // the TXID must not poison DnsHostnameCache under the query name —
+            // SocksUidBridge pins CONNECTs to cached IPs. (Same policy as
+            // SocksDnsBootstrapRelay.bindDohResponse.) Mismatched replies are
+            // still forwarded verbatim to the app below; we just don't learn.
+            val nameBound = queryName == null || replyName == null ||
+                queryName.equals(replyName, ignoreCase = true)
+            val hostForCache = if (nameBound) queryName ?: replyName else null
             if (hostForCache != null && parsedReply != null && parsedReply.aRecords.isNotEmpty()) {
                 for (ip in parsedReply.aRecords) {
                     DnsHostnameCache.put(ip, hostForCache)
                 }
-            } else {
+            } else if (nameBound) {
                 val clientSport = when (version) {
                     4 -> {
                         val ihlOut = (packet[0].toInt() and 0x0f) * 4
