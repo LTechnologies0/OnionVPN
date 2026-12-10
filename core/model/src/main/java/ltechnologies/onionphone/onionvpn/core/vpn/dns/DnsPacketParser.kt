@@ -5,6 +5,8 @@ import ltechnologies.onionphone.onionvpn.core.model.TorNetPolicy
 /**
  * Minimal DNS message parser for firewall hostname attribution and torrified DNS mux.
  *
+ * Lives in core:model (package kept as core.vpn.dns) so core:tor's DNSPort
+ * resolver shares the one canonical parser instead of a private copy.
  * Extracts the first question QNAME and A/AAAA answer RDATA addresses.
  * Rejects oversize QDCOUNT and invalid QNAME/address records (fail-closed).
  */
@@ -86,6 +88,38 @@ object DnsPacketParser {
             }
         }
         return ParsedDns(id, isResponse, qname, qtype, answers)
+    }
+
+    /**
+     * End offset (exclusive) of the DNS name at [start], following compression
+     * pointers for the returned offset semantics of [readName]. This is the
+     * single canonical name walker — callers (automap synth, bootstrap relay,
+     * TC synthesis, Tor DNSPort resolve) must use it instead of hand-rolled
+     * label skippers that drifted on pointer/label validation.
+     */
+    fun nameEnd(dns: ByteArray, msgOffset: Int, start: Int, end: Int): Int? =
+        readName(dns, msgOffset, start, end)?.second
+
+    /**
+     * End offset (exclusive) of the question section starting at [start]
+     * ([qdCount] questions, each QNAME + QTYPE + QCLASS), or null if malformed
+     * or [qdCount] exceeds [TorNetPolicy.MAX_DNS_QDCOUNT].
+     */
+    fun questionSectionEnd(
+        dns: ByteArray,
+        msgOffset: Int,
+        start: Int,
+        end: Int,
+        qdCount: Int,
+    ): Int? {
+        if (qdCount < 0 || qdCount > TorNetPolicy.MAX_DNS_QDCOUNT) return null
+        var pos = start
+        repeat(qdCount) {
+            pos = nameEnd(dns, msgOffset, pos, end) ?: return null
+            pos += 4
+            if (pos > end) return null
+        }
+        return pos
     }
 
     /**

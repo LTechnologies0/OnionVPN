@@ -185,6 +185,13 @@ class TorDnsResolveTest {
         return resp
     }
 
+    @Test(expected = IllegalArgumentException::class)
+    fun resolveA_rejectsNameOverWireLength255() {
+        // 130 one-char labels: 261 chars, wire length 130*2+1 = 261 > 255.
+        val host = ("a.".repeat(130)) + "a"
+        TorDnsResolve.resolveA(hostname = host, dnsPort = 1, timeoutMs = 500)
+    }
+
     private fun findNameEnd(buf: ByteArray, start: Int): Int {
         var i = start
         while (i < buf.size) {

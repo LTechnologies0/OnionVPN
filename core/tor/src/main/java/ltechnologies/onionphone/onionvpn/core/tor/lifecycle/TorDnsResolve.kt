@@ -9,8 +9,8 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
 import java.util.concurrent.ThreadLocalRandom
-import kotlin.math.min
 import ltechnologies.onionphone.onionvpn.core.model.observability.OpTrace
+import ltechnologies.onionphone.onionvpn.core.vpn.dns.DnsPacketParser
 import timber.log.Timber
 
 /**
@@ -76,9 +76,20 @@ object TorDnsResolve {
                 if (flags and 0x0200 != 0) {
                     // TC: response truncated at the advertised UDP size —
                     // retry the same query over TCP (RFC 1035 §4.2.2).
-                    return resolveViaTcp(query, id, dnsHost, dnsPort, deadlineNs)
+                    return resolveViaTcp(query, id, host, dnsHost, dnsPort, deadlineNs)
                 }
-                val ip = parseFirstA(buf, resp.length)
+                val parsed = DnsPacketParser.parse(buf, 0, resp.length)
+                if (parsed == null) {
+                    val err = "DNSPort returned no A"
+                    Timber.w(err)
+                    OpTrace.warn("tor", err)
+                    throw IllegalStateException(err)
+                }
+                if (!parsed.qname.equals(host, ignoreCase = true)) {
+                    // Question echo mismatch — not our answer; keep waiting.
+                    continue
+                }
+                val ip = parsed.aRecords.firstOrNull { it.indexOf(':') < 0 }
                 if (ip == null) {
                     val err = "DNSPort returned no A"
                     Timber.w(err)
@@ -99,6 +110,7 @@ object TorDnsResolve {
     private fun resolveViaTcp(
         query: ByteArray,
         id: Int,
+        hostnameForTcp: String,
         dnsHost: String,
         dnsPort: Int,
         deadlineNs: Long,
@@ -127,7 +139,12 @@ object TorDnsResolve {
                 if (flags and 0x000f != 0) {
                     throw IllegalStateException("DNSPort TCP RCODE=${flags and 0x000f}")
                 }
-                val ip = parseFirstA(buf, buf.size)
+                val parsed = DnsPacketParser.parse(buf, 0, buf.size)
+                    ?: throw IllegalStateException("DNSPort TCP returned no A")
+                if (!parsed.qname.equals(hostnameForTcp, ignoreCase = true)) {
+                    throw IllegalStateException("DNSPort TCP question mismatch")
+                }
+                val ip = parsed.aRecords.firstOrNull { it.indexOf(':') < 0 }
                     ?: throw IllegalStateException("DNSPort TCP returned no A")
                 Timber.d("DNSPort RESOLVE ok (TCP retry after TC)")
                 return ip
@@ -147,6 +164,9 @@ object TorDnsResolve {
     private fun buildQuery(hostname: String, id: Int): ByteArray {
         val labels = hostname.split('.').filter { it.isNotEmpty() }
         val nameLen = labels.sumOf { 1 + it.length } + 1
+        // RFC 1035 wire-format name limit (253-char hostnames of 1-char labels
+        // can still exceed it) — refuse rather than emit a malformed query.
+        require(nameLen <= 255) { "DNS name wire length > 255" }
         // +11: EDNS0 OPT additional (root name, type, class=4096, ttl, rdlen).
         val packet = ByteArray(12 + nameLen + 4 + 11)
         val bb = ByteBuffer.wrap(packet)
@@ -173,62 +193,5 @@ object TorDnsResolve {
         bb.putInt(0) // TTL (EDNS options none)
         bb.putShort(0) // RDLEN
         return packet
-    }
-
-    private fun parseFirstA(data: ByteArray, length: Int): String? {
-        if (length < 12) return null
-        val bb = ByteBuffer.wrap(data, 0, length)
-        bb.position(4)
-        val qd = bb.short.toInt() and 0xffff
-        val an = bb.short.toInt() and 0xffff
-        bb.short // NS
-        bb.short // AR
-        // Skip questions
-        repeat(qd) {
-            skipName(bb)
-            if (bb.remaining() < 4) return null
-            bb.short
-            bb.short
-        }
-        repeat(an) {
-            skipName(bb)
-            if (bb.remaining() < 10) return null
-            val type = bb.short.toInt() and 0xffff
-            bb.short // class
-            bb.int // ttl
-            val rdLen = bb.short.toInt() and 0xffff
-            if (bb.remaining() < rdLen) return null
-            if (type == 1 && rdLen == 4) {
-                val a = bb.get().toInt() and 0xff
-                val b = bb.get().toInt() and 0xff
-                val c = bb.get().toInt() and 0xff
-                val d = bb.get().toInt() and 0xff
-                return "$a.$b.$c.$d"
-            }
-            bb.position(min(bb.limit(), bb.position() + rdLen))
-        }
-        return null
-    }
-
-    private fun skipName(bb: ByteBuffer) {
-        while (bb.hasRemaining()) {
-            val len = bb.get().toInt() and 0xff
-            when {
-                len == 0 -> return
-                len and 0xC0 == 0xC0 -> {
-                    // pointer — consume second byte and done
-                    if (!bb.hasRemaining()) return
-                    bb.get()
-                    return
-                }
-                else -> {
-                    if (bb.remaining() < len) {
-                        bb.position(bb.limit())
-                        return
-                    }
-                    bb.position(bb.position() + len)
-                }
-            }
-        }
     }
 }

@@ -87,27 +87,12 @@ object DnsOnionAutomapReply {
     }
 
     /** End offset (exclusive) of first question section within the DNS message. */
-    private fun questionSectionEnd(queryDns: ByteArray, queryOffset: Int, queryLen: Int): Int? {
-        var pos = queryOffset + 12
-        val end = queryOffset + queryLen
-        while (pos < end) {
-            val len = queryDns[pos].toInt() and 0xff
-            when {
-                len == 0 -> {
-                    pos += 1
-                    break
-                }
-                (len and 0xc0) == 0xc0 -> {
-                    pos += 2
-                    break
-                }
-                else -> {
-                    pos += 1 + len
-                    if (pos > end) return null
-                }
-            }
-        }
-        if (pos + 4 > end) return null
-        return pos + 4
-    }
+    private fun questionSectionEnd(queryDns: ByteArray, queryOffset: Int, queryLen: Int): Int? =
+        DnsPacketParser.questionSectionEnd(
+            dns = queryDns,
+            msgOffset = queryOffset,
+            start = queryOffset + 12,
+            end = queryOffset + queryLen,
+            qdCount = 1,
+        )
 }

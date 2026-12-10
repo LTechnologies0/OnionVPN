@@ -122,6 +122,10 @@ object DnsCryptResolver {
         d.writeShort(0)
         d.writeShort(0)
         d.writeShort(0)
+        // RFC 1035: wire-format name ≤ 255 octets (Σ(label+1)+root). Hostname
+        // ≤253 chars can still exceed it with many 1-char labels.
+        val wireLen = hostname.split('.').sumOf { it.toByteArray(Charsets.US_ASCII).size + 1 } + 1
+        require(wireLen <= 255) { "DNS name wire length > 255" }
         for (label in hostname.split('.')) {
             val bytes = label.toByteArray(Charsets.US_ASCII)
             require(bytes.size in 1..63) { "bad DNS label" }

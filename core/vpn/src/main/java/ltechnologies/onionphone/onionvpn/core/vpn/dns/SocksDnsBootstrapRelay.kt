@@ -675,24 +675,7 @@ class SocksDnsBootstrapRelay(
         /** True when the first question is IN/A (TYPE=1). */
         internal fun isInetAQuery(query: ByteArray): Boolean {
             if (query.size < 16) return false
-            var pos = 12
-            while (pos < query.size) {
-                val len = query[pos].toInt() and 0xff
-                when {
-                    len == 0 -> {
-                        pos += 1
-                        break
-                    }
-                    (len and 0xc0) == 0xc0 -> {
-                        pos += 2
-                        break
-                    }
-                    else -> {
-                        pos += 1 + len
-                        if (pos > query.size) return false
-                    }
-                }
-            }
+            val pos = DnsPacketParser.nameEnd(query, 0, 12, query.size) ?: return false
             if (pos + 4 > query.size) return false
             val qtype = ((query[pos].toInt() and 0xff) shl 8) or (query[pos + 1].toInt() and 0xff)
             val qclass = ((query[pos + 2].toInt() and 0xff) shl 8) or (query[pos + 3].toInt() and 0xff)

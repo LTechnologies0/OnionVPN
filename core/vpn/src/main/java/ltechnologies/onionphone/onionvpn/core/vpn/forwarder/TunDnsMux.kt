@@ -1057,33 +1057,13 @@ class TunDnsMux(
         internal fun buildTruncatedResponse(response: ByteArray, length: Int, out: ByteArray): Int? {
             if (length < 12 || out.size < 12) return null
             val qdCount = ((response[4].toInt() and 0xff) shl 8) or (response[5].toInt() and 0xff)
-            var pos = 12
-            repeat(qdCount.coerceAtMost(8)) {
-                // Walk one QNAME: labels, terminator, or compression pointer
-                // (pointers end the name in-place; target bytes not followed).
-                var guard = 0
-                while (true) {
-                    if (pos >= length || ++guard > length) return null
-                    val labelLen = response[pos].toInt() and 0xff
-                    when {
-                        labelLen == 0 -> {
-                            pos++
-                            break
-                        }
-                        labelLen and 0xC0 == 0xC0 -> {
-                            pos += 2
-                            break
-                        }
-                        labelLen and 0xC0 != 0 -> return null
-                        else -> {
-                            pos += 1 + labelLen
-                            if (pos > length) return null
-                        }
-                    }
-                }
-                pos += 4 // QTYPE + QCLASS
-                if (pos > length) return null
-            }
+            val pos = DnsPacketParser.questionSectionEnd(
+                dns = response,
+                msgOffset = 0,
+                start = 12,
+                end = length,
+                qdCount = qdCount,
+            ) ?: return null
             if (pos > out.size) return null
             System.arraycopy(response, 0, out, 0, 12)
             out[2] = (out[2].toInt() or 0x02).toByte() // TC
