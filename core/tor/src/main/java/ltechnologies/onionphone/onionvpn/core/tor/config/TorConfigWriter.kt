@@ -151,7 +151,14 @@ object TorConfigWriter {
         appendLine("CookieAuthFileGroupReadable 0")
         appendLine("ControlSocketsGroupWritable 0")
         appendLine("AvoidDiskWrites 1")
-        appendLine("DormantCanceledByStartup 1")
+        // Torrc audit #9: 0 (Tor default; the manual cautions packagers
+        // against 1 when Tor can start at boot with no controller present —
+        // this app auto-starts at BOOT_COMPLETED). Activation is explicitly
+        // controller-owned: SIGNAL ACTIVE immediately after control connect
+        // (TorProcessManager), never implicit at spawn. Verified on host
+        // Tor 0.4.9.16: =0 still bootstraps once activated, and the early
+        // SIGNAL ACTIVE makes the waitForBootstrap ordering robust either way.
+        appendLine("DormantCanceledByStartup 0")
         // Idle timeout before Tor goes dormant on its own (battery). Controller can SIGNAL ACTIVE.
         appendLine("DormantClientTimeout 30 minutes")
         appendLine("SafeLogging 1")

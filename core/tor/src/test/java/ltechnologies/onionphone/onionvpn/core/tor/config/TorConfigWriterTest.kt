@@ -324,6 +324,7 @@ class TorConfigWriterTest {
             "CookieAuthFileGroupReadable 0",
             "ControlSocketsGroupWritable 0",
             "ClientOnly 1",
+            "DormantCanceledByStartup 0",
         )) {
             assertTrue("missing pin: $pin", torrc.contains("\n$pin\n") || torrc.startsWith("$pin\n"))
         }

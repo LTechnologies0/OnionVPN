@@ -359,6 +359,12 @@ class TorProcessManager(
                     bridgesConfigured = TorBridgeConfig.isConfigured(preferences.torBridges),
                 )
             }
+            // Torrc audit #9: DormantCanceledByStartup is now 0, so activation
+            // is controller-owned — SIGNAL ACTIVE immediately after connect,
+            // BEFORE the bootstrap wait (a dormant Tor would stall it).
+            // Propagate failure: this is now load-bearing (the old trailing
+            // call discarded the Result entirely).
+            OpTrace.stepSuspending("tor", "set_active") { control.setActive().getOrThrow() }
             OpTrace.stepSuspending("tor", "bootstrap", ProcessLogLevel.INFO) {
                 waitForBootstrap(ports)
             }
@@ -366,7 +372,6 @@ class TorProcessManager(
                 ensureGeoIpFiles(socksPort = ports.torProbeSocksPort)
                 applyGeoIpIfPresent()
             }
-            OpTrace.stepSuspending("tor", "set_active") { control.setActive() }
             OpTrace.info(
                 "tor",
                 "Tor ready socks=${ports.torSocksPort} " +
