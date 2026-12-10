@@ -4,6 +4,8 @@ import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -339,6 +341,33 @@ class SocksDnsBootstrapRelay(
     private fun remainingMs(deadlineNs: Long): Long =
         ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
 
+    /**
+     * Stream over [socket]'s input that re-arms `soTimeout` to
+     * min(25s per-read cap, remaining chain budget) before every underlying
+     * read and fails once the shared deadline passes. Keeps many-small-reads
+     * HTTP parsing inside the one 120s resolve budget.
+     */
+    private fun deadlineArmedStream(socket: Socket, deadlineNs: Long): InputStream =
+        object : FilterInputStream(socket.getInputStream()) {
+            private fun arm() {
+                val rem = remainingMs(deadlineNs)
+                if (rem <= 0L) {
+                    throw java.net.SocketTimeoutException("DoH resolve deadline exceeded")
+                }
+                socket.soTimeout = minOf(RAW_SSL_READ_CAP_MS, rem).toInt().coerceAtLeast(1)
+            }
+
+            override fun read(): Int {
+                arm()
+                return super.read()
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                arm()
+                return super.read(b, off, len)
+            }
+        }
+
     private fun resolveViaTorA(udpQuery: ByteArray, deadlineNs: Long): ByteArray? {
         if (!isInetAQuery(udpQuery)) return null
         val parsed = DnsPacketParser.parse(udpQuery, 0, udpQuery.size) ?: return null
@@ -392,9 +421,10 @@ class SocksDnsBootstrapRelay(
             // over Socks5Client often got EOF mid-handshake on onionmasq sidecar.
             resolveViaDohOkHttp(udpQuery, endpoint, remaining)?.let { return it }
             if (!running.get()) return null
-            remaining = remainingMs(deadlineNs)
-            if (remaining <= 0L) return null
-            resolveViaDohRawSsl(udpQuery, endpoint, remaining)?.let { return it }
+            // Pass the shared deadline itself (not a remainingMs snapshot):
+            // the raw-SSL leg recomputes what's left before each target and
+            // each phase so its legs cannot overrun the 120s chain budget.
+            resolveViaDohRawSsl(udpQuery, endpoint, deadlineNs)?.let { return it }
         }
         return null
     }
@@ -479,13 +509,16 @@ class SocksDnsBootstrapRelay(
     private fun resolveViaDohRawSsl(
         udpQuery: ByteArray,
         endpoint: DohEndpoint,
-        remainingMs: Long,
+        deadlineNs: Long,
     ): ByteArray? {
-        if (!running.get() || remainingMs <= 0L) return null
         // IP CONNECT + SNI avoids a second remote resolve; hostname CONNECT is SOCKS5h.
         val targets = listOf(endpoint.connectHost, endpoint.sniHost).distinct()
         for (connectHost in targets) {
             if (!running.get()) return null
+            // Recompute per target: a slow first CONNECT must not hand the
+            // second target a stale budget that overruns the chain deadline.
+            val remainingAtTarget = remainingMs(deadlineNs)
+            if (remainingAtTarget <= 0L) return null
             var rawSocket: Socket? = null
             try {
                 val tcpSocket = Socks5Client(
@@ -493,14 +526,16 @@ class SocksDnsBootstrapRelay(
                     proxyPort = socksPort,
                     username = socksUser,
                     password = socksPass,
-                    connectTimeoutMs = 15_000,
-                    handshakeTimeoutMs = minOf(120_000L, remainingMs).toInt().coerceAtLeast(1),
+                    connectTimeoutMs = minOf(15_000L, remainingAtTarget).toInt().coerceAtLeast(1),
+                    handshakeTimeoutMs = minOf(120_000L, remainingAtTarget).toInt().coerceAtLeast(1),
                 ).connect(connectHost, endpoint.port)
                 rawSocket = tcpSocket
                 liveSockets.add(tcpSocket)
                 tcpSocket.use { tcp ->
                     if (!running.get()) return null
-                    tcp.soTimeout = minOf(25_000L, remainingMs).toInt().coerceAtLeast(1)
+                    val remTcp = remainingMs(deadlineNs)
+                    if (remTcp <= 0L) return null
+                    tcp.soTimeout = minOf(RAW_SSL_READ_CAP_MS, remTcp).toInt().coerceAtLeast(1)
                     val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
                     val ssl = sslFactory.createSocket(
                         tcp,
@@ -512,14 +547,21 @@ class SocksDnsBootstrapRelay(
                     runCatching {
                         ssl.enabledProtocols = arrayOf("TLSv1.3", "TLSv1.2")
                     }
-                    ssl.soTimeout = minOf(25_000L, remainingMs).toInt().coerceAtLeast(1)
+                    val remSsl = remainingMs(deadlineNs)
+                    if (remSsl <= 0L) return null
+                    ssl.soTimeout = minOf(RAW_SSL_READ_CAP_MS, remSsl).toInt().coerceAtLeast(1)
                     ssl.startHandshake()
                     val hv = HttpsURLConnection.getDefaultHostnameVerifier()
                     if (!hv.verify(endpoint.sniHost, ssl.session)) {
                         throw SSLPeerUnverifiedException("DoH hostname mismatch")
                     }
+                    if (remainingMs(deadlineNs) <= 0L) return null
                     val out = BufferedOutputStream(ssl.getOutputStream())
-                    val inp = BufferedInputStream(ssl.getInputStream())
+                    // Re-arm SO_TIMEOUT from the shared deadline before every
+                    // underlying read: HTTP header/body parsing is many small
+                    // reads, and per-read timeouts alone let a trickling DoH
+                    // endpoint pin this worker past the chain budget.
+                    val inp = BufferedInputStream(deadlineArmedStream(ssl, deadlineNs))
                     val headers = buildString {
                         append("POST ${endpoint.path} HTTP/1.1\r\n")
                         append("Host: ${endpoint.sniHost}\r\n")
@@ -650,6 +692,8 @@ class SocksDnsBootstrapRelay(
         private const val RESOLVE_BUDGET_MS = 120_000L
         /** Cumulative per-query budget for TCP DNS length+payload reads. */
         private const val TCP_QUERY_READ_MS = 20_000L
+        /** Per-read cap inside the raw-SSL leg (overall bound is the shared deadline). */
+        private const val RAW_SSL_READ_CAP_MS = 25_000L
         /** DoH response cap — parity between OkHttp and raw-SSL paths. */
         private const val MAX_DOH_BODY = 4096
         private val DNS_MESSAGE_MEDIA = "application/dns-message".toMediaType()

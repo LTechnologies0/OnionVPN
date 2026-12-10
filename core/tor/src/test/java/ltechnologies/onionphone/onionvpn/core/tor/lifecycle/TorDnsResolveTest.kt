@@ -142,6 +142,84 @@ class TorDnsResolveTest {
         }
     }
 
+    @Test
+    fun resolveA_tcpTrickleRespectsSharedDeadline() {
+        // UDP answers TC; the TCP leg then trickles the payload one byte per
+        // 100ms. The shared 1.5s deadline must cut the read off (per-read
+        // SO_TIMEOUT alone would happily run to completion at ~4s+).
+        val udpSock = DatagramSocket(0, java.net.InetAddress.getByName("127.0.0.1"))
+        val port = udpSock.localPort
+        val tcpServer = java.net.ServerSocket(port, 1, java.net.InetAddress.getByName("127.0.0.1"))
+        val executor = Executors.newSingleThreadExecutor()
+        executor.execute {
+            val buf = ByteArray(4096)
+            val req = DatagramPacket(buf, buf.size)
+            udpSock.soTimeout = 5_000
+            udpSock.receive(req)
+            val id0 = buf[0]
+            val id1 = buf[1]
+            val nameEnd = findNameEnd(buf, 12)
+            val qLen = nameEnd - 12 + 4
+            udpSock.send(
+                DatagramPacket(
+                    buildResponse(id0, id1, buf, qLen, flagsHi = 0x82.toByte(), anCount = 0),
+                    12 + qLen,
+                    req.address,
+                    req.port,
+                ),
+            )
+            tcpServer.soTimeout = 5_000
+            try {
+                tcpServer.accept().use { conn ->
+                    val input = java.io.DataInputStream(conn.getInputStream())
+                    val len = input.readUnsignedShort()
+                    val q = ByteArray(len)
+                    input.readFully(q)
+                    val resp = buildResponse(
+                        q[0],
+                        q[1],
+                        q,
+                        qLen,
+                        flagsHi = 0x81.toByte(),
+                        anCount = 1,
+                        withAnswer = true,
+                    )
+                    val out = conn.getOutputStream()
+                    out.write((resp.size shr 8) and 0xff)
+                    out.flush()
+                    // Trickle length-low-byte + payload, 1 byte / 100ms.
+                    for (i in 1 until resp.size) {
+                        out.write(if (i == 1) resp.size and 0xff else resp[i - 1].toInt())
+                        out.flush()
+                        Thread.sleep(100)
+                    }
+                }
+            } catch (_: Exception) {
+                // Client deadline-cuts and closes; server write fails — expected.
+            }
+        }
+        try {
+            val startNs = System.nanoTime()
+            try {
+                TorDnsResolve.resolveA(
+                    hostname = "example.com",
+                    dnsPort = port,
+                    timeoutMs = 1_500,
+                    dnsHost = "127.0.0.1",
+                )
+                org.junit.Assert.fail("trickling TCP leg must hit the shared deadline")
+            } catch (e: IllegalStateException) {
+                val elapsedMs = (System.nanoTime() - startNs) / 1_000_000
+                assertTrue("elapsedMs=$elapsedMs", elapsedMs in 1_200..4_000)
+            }
+        } finally {
+            runCatching { udpSock.close() }
+            runCatching { tcpServer.close() }
+            executor.shutdownNow()
+            executor.awaitTermination(2, TimeUnit.SECONDS)
+        }
+    }
+
     /** Build header+question response; optionally one A answer 192.0.2.1. */
     private fun buildResponse(
         id0: Byte,

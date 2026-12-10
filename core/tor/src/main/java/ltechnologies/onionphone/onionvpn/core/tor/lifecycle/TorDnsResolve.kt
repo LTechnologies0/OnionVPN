@@ -115,23 +115,46 @@ object TorDnsResolve {
         dnsPort: Int,
         deadlineNs: Long,
     ): String {
-        val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+        // Recompute the remaining shared budget before every phase: the UDP
+        // leg may have consumed most of it, and a snapshot taken here would
+        // let connect+reads overrun the caller's deadline (and a per-read
+        // SO_TIMEOUT would let a trickling TCP peer extend it indefinitely).
+        fun remainingMs(): Long = (deadlineNs - System.nanoTime()) / 1_000_000L
         try {
+            val remAtEntry = remainingMs()
+            if (remAtEntry <= 0L) throw IllegalStateException("DNSPort TCP retry deadline exceeded")
             Socket().use { sock ->
                 sock.connect(
                     InetSocketAddress(InetAddress.getByName(dnsHost), dnsPort),
-                    remainingMs.toInt().coerceAtMost(30_000),
+                    remAtEntry.toInt().coerceAtMost(30_000).coerceAtLeast(1),
                 )
-                sock.soTimeout = remainingMs.toInt().coerceAtMost(120_000)
                 val out = DataOutputStream(sock.getOutputStream())
                 out.writeShort(query.size)
                 out.write(query)
                 out.flush()
                 val input = DataInputStream(sock.getInputStream())
-                val len = input.readUnsignedShort()
+                // readFully that re-arms SO_TIMEOUT from the shared deadline
+                // before every chunk, so trickled bytes shrink the window
+                // instead of resetting it.
+                fun readFullyDeadline(buf: ByteArray) {
+                    var off = 0
+                    while (off < buf.size) {
+                        val rem = remainingMs()
+                        if (rem <= 0L) {
+                            throw IllegalStateException("DNSPort TCP retry deadline exceeded")
+                        }
+                        sock.soTimeout = rem.toInt().coerceAtMost(120_000).coerceAtLeast(1)
+                        val n = input.read(buf, off, buf.size - off)
+                        if (n < 0) throw java.io.EOFException("DNSPort TCP EOF at $off/${buf.size}")
+                        off += n
+                    }
+                }
+                val lenBuf = ByteArray(2)
+                readFullyDeadline(lenBuf)
+                val len = ((lenBuf[0].toInt() and 0xff) shl 8) or (lenBuf[1].toInt() and 0xff)
                 require(len in 12..TCP_RESPONSE_CAP) { "bad TCP DNS length $len" }
                 val buf = ByteArray(len)
-                input.readFully(buf)
+                readFullyDeadline(buf)
                 val respId = ((buf[0].toInt() and 0xff) shl 8) or (buf[1].toInt() and 0xff)
                 if (respId != id) throw IllegalStateException("DNSPort TCP TXID mismatch")
                 val flags = ((buf[2].toInt() and 0xff) shl 8) or (buf[3].toInt() and 0xff)
