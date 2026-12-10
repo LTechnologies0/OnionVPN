@@ -217,7 +217,9 @@ class SocksDnsBootstrapRelay(
     }
 
     private fun udpReceiveLoop(sock: DatagramSocket) {
-        val buf = ByteArray(2048)
+        // 4096 (EDNS max) to match the TCP path cap — 2048 silently
+        // truncated oversize UDP queries into unparseable drops.
+        val buf = ByteArray(4096)
         while (running.get()) {
             try {
                 val packet = DatagramPacket(buf, buf.size)
@@ -306,14 +308,22 @@ class SocksDnsBootstrapRelay(
 
     /**
      * Prefer Tor-native resolve for A queries; fall back to DoH over SOCKS.
+     * One overall budget ([RESOLVE_BUDGET_MS], the Tor SocksTimeout /
+     * DNSCrypt netprobe_timeout anchor) caps the whole chain — previously
+     * RESOLVE(120s) → 4 endpoints × (OkHttp 45s + raw SSL 120s×2) could pin
+     * a worker for 10+ minutes per query.
      */
     private fun resolveQuery(udpQuery: ByteArray): ByteArray? {
         if (!running.get()) return null
-        resolveViaTorA(udpQuery)?.let { return it }
-        return resolveViaDoh(udpQuery)
+        val deadlineNs = System.nanoTime() + RESOLVE_BUDGET_MS * 1_000_000L
+        resolveViaTorA(udpQuery, deadlineNs)?.let { return it }
+        return resolveViaDoh(udpQuery, deadlineNs)
     }
 
-    private fun resolveViaTorA(udpQuery: ByteArray): ByteArray? {
+    private fun remainingMs(deadlineNs: Long): Long =
+        ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+
+    private fun resolveViaTorA(udpQuery: ByteArray, deadlineNs: Long): ByteArray? {
         if (!isInetAQuery(udpQuery)) return null
         val parsed = DnsPacketParser.parse(udpQuery, 0, udpQuery.size) ?: return null
         val qname = parsed.qname?.takeIf { it.isNotBlank() } ?: return null
@@ -323,6 +333,8 @@ class SocksDnsBootstrapRelay(
         }
 
         if (useSocksResolve) {
+            val remaining = remainingMs(deadlineNs)
+            if (remaining <= 0L) return null
             runCatching {
                 Socks5Client(
                     proxyHost = socksHost,
@@ -330,7 +342,7 @@ class SocksDnsBootstrapRelay(
                     username = socksUser,
                     password = socksPass,
                     connectTimeoutMs = 15_000,
-                    handshakeTimeoutMs = 120_000,
+                    handshakeTimeoutMs = minOf(120_000L, remaining).toInt().coerceAtLeast(1),
                 ).resolve(qname)
             }.onSuccess { addr ->
                 val host = addr.hostAddress?.substringBefore('%') ?: return@onSuccess
@@ -348,7 +360,7 @@ class SocksDnsBootstrapRelay(
         return null
     }
 
-    private fun resolveViaDoh(udpQuery: ByteArray): ByteArray? {
+    private fun resolveViaDoh(udpQuery: ByteArray, deadlineNs: Long): ByteArray? {
         if (!running.get()) return null
         val endpoints = buildList {
             add(DohEndpoint(dohConnectHost, dohSniHost, dohPort, dohPath))
@@ -358,11 +370,15 @@ class SocksDnsBootstrapRelay(
         }
         for (endpoint in endpoints) {
             if (!running.get()) return null
+            var remaining = remainingMs(deadlineNs)
+            if (remaining <= 0L) return null
             // Prefer OkHttp (battle-tested TLS+ALPN over Java SOCKS) — raw SSLSocket
             // over Socks5Client often got EOF mid-handshake on onionmasq sidecar.
-            resolveViaDohOkHttp(udpQuery, endpoint)?.let { return it }
+            resolveViaDohOkHttp(udpQuery, endpoint, remaining)?.let { return it }
             if (!running.get()) return null
-            resolveViaDohRawSsl(udpQuery, endpoint)?.let { return it }
+            remaining = remainingMs(deadlineNs)
+            if (remaining <= 0L) return null
+            resolveViaDohRawSsl(udpQuery, endpoint, remaining)?.let { return it }
         }
         return null
     }
@@ -371,8 +387,12 @@ class SocksDnsBootstrapRelay(
      * DoH via OkHttp → Java SOCKS5h (hostname CONNECT) → Tor/onionmasq sidecar.
      * Same pattern as ExitIpValidator — Conscrypt + ALPN handled by OkHttp.
      */
-    private fun resolveViaDohOkHttp(udpQuery: ByteArray, endpoint: DohEndpoint): ByteArray? {
-        if (!running.get()) return null
+    private fun resolveViaDohOkHttp(
+        udpQuery: ByteArray,
+        endpoint: DohEndpoint,
+        remainingMs: Long,
+    ): ByteArray? {
+        if (!running.get() || remainingMs <= 0L) return null
         return try {
             val client = OkHttpClient.Builder()
                 .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort)))
@@ -380,7 +400,8 @@ class SocksDnsBootstrapRelay(
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(25, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS)
-                .callTimeout(45, TimeUnit.SECONDS)
+                // Cap the per-endpoint attempt by the overall resolve budget.
+                .callTimeout(minOf(45_000L, remainingMs).coerceAtLeast(1L), TimeUnit.MILLISECONDS)
                 .retryOnConnectionFailure(true)
                 .applyTorClientHardening()
                 .build()
@@ -402,9 +423,12 @@ class SocksDnsBootstrapRelay(
                         )
                         return@withCredentials null
                     }
-                    response.body?.bytes()?.let { raw ->
-                        bindDohResponse(udpQuery, raw)
-                    }
+                    val body = response.body ?: return@withCredentials null
+                    // Bounded read (parity with the raw path's 4096 cap):
+                    // body.bytes() was unbounded — a misbehaving DoH endpoint
+                    // could force arbitrary allocation.
+                    val raw = readCappedBody(body) ?: return@withCredentials null
+                    bindDohResponse(udpQuery, raw)
                 }
             }
         } catch (error: Exception) {
@@ -415,9 +439,33 @@ class SocksDnsBootstrapRelay(
         }
     }
 
+    /**
+     * Read at most [MAX_DOH_BODY] bytes; null if the declared length or the
+     * streamed total exceeds it (parity with the raw-SSL path's 4096 cap).
+     */
+    private fun readCappedBody(body: okhttp3.ResponseBody): ByteArray? {
+        if (body.contentLength() > MAX_DOH_BODY) return null
+        val source = body.source()
+        val out = java.io.ByteArrayOutputStream()
+        val chunk = ByteArray(1024)
+        var total = 0
+        while (true) {
+            val n = source.read(chunk)
+            if (n == -1) break
+            total += n
+            if (total > MAX_DOH_BODY) return null
+            out.write(chunk, 0, n)
+        }
+        return out.toByteArray()
+    }
+
     /** Fallback: Socks5Client CONNECT (IP then hostname) + SSLSocket with SNI. */
-    private fun resolveViaDohRawSsl(udpQuery: ByteArray, endpoint: DohEndpoint): ByteArray? {
-        if (!running.get()) return null
+    private fun resolveViaDohRawSsl(
+        udpQuery: ByteArray,
+        endpoint: DohEndpoint,
+        remainingMs: Long,
+    ): ByteArray? {
+        if (!running.get() || remainingMs <= 0L) return null
         // IP CONNECT + SNI avoids a second remote resolve; hostname CONNECT is SOCKS5h.
         val targets = listOf(endpoint.connectHost, endpoint.sniHost).distinct()
         for (connectHost in targets) {
@@ -429,10 +477,10 @@ class SocksDnsBootstrapRelay(
                     username = socksUser,
                     password = socksPass,
                     connectTimeoutMs = 15_000,
-                    handshakeTimeoutMs = 120_000,
+                    handshakeTimeoutMs = minOf(120_000L, remainingMs).toInt().coerceAtLeast(1),
                 ).connect(connectHost, endpoint.port).use { tcp ->
                     if (!running.get()) return null
-                    tcp.soTimeout = 25_000
+                    tcp.soTimeout = minOf(25_000L, remainingMs).toInt().coerceAtLeast(1)
                     val sslFactory = SSLSocketFactory.getDefault() as SSLSocketFactory
                     val ssl = sslFactory.createSocket(
                         tcp,
@@ -444,7 +492,7 @@ class SocksDnsBootstrapRelay(
                     runCatching {
                         ssl.enabledProtocols = arrayOf("TLSv1.3", "TLSv1.2")
                     }
-                    ssl.soTimeout = 25_000
+                    ssl.soTimeout = minOf(25_000L, remainingMs).toInt().coerceAtLeast(1)
                     ssl.startHandshake()
                     val hv = HttpsURLConnection.getDefaultHostnameVerifier()
                     if (!hv.verify(endpoint.sniHost, ssl.session)) {
@@ -576,6 +624,10 @@ class SocksDnsBootstrapRelay(
         const val DEFAULT_DOH_PATH = "/dns-query"
         private const val WORKERS = 4
         private const val WORK_QUEUE_CAPACITY = 32
+        /** Overall per-query resolve budget — Tor SocksTimeout / DNSCrypt netprobe_timeout anchor. */
+        private const val RESOLVE_BUDGET_MS = 120_000L
+        /** DoH response cap — parity between OkHttp and raw-SSL paths. */
+        private const val MAX_DOH_BODY = 4096
         private val DNS_MESSAGE_MEDIA = "application/dns-message".toMediaType()
 
         private data class DohEndpoint(
