@@ -192,29 +192,36 @@ internal class TorControlTransport(
         val localReader = reader ?: return
         val gen = generation.get()
         readerThread = Thread({
+            // AsyncReply grouping state (control audit #5) — reader-owned.
+            val assembler = AsyncReplyAssembler()
             try {
                 while (running.get() && generation.get() == gen) {
                     val line = localReader.readLine() ?: break
-                    // Async demux (control audit #1): a `650 `-prefixed line
-                    // INSIDE a `250+…` data block is body data (circuit/
-                    // stream ID 650), not an async reply — the old check ran
-                    // before the data-block state was consulted and stole
-                    // those entries from GETINFO replies. Snapshot the flag
-                    // under replyLock; dispatch outside it.
+                    // Async demux (control audits #1/#5): a `650`-prefixed
+                    // line INSIDE a sync `250+…` data block is body data
+                    // (circuit/stream ID 650), never an async reply — the
+                    // flag is consulted first. Outside sync data, the
+                    // assembler groups 650-/650+/end lines into ONE payload
+                    // (or reports the line unconsumed for sync handling).
                     val inData = synchronized(replyLock) { inMultilineData }
-                    if (isAsyncDemuxLine(line, inData)) {
-                        // Per-event guard (control audit #4): a throwing
-                        // callback drops THIS event, never the connection.
-                        try {
-                            onAsyncPayload(line.substring(4))
-                        } catch (cbError: Exception) {
-                            Timber.w(
-                                cbError,
-                                "Tor control async callback failed (%s) — event dropped",
-                                cbError.javaClass.simpleName,
-                            )
+                    if (!inData) {
+                        val payload = assembler.accept(line)
+                        if (assembler.lastConsumed) {
+                            if (payload != null) {
+                                // Per-event guard (control audit #4): a
+                                // throwing callback drops THIS event only.
+                                try {
+                                    onAsyncPayload(payload)
+                                } catch (cbError: Exception) {
+                                    Timber.w(
+                                        cbError,
+                                        "Tor control async callback failed (%s) — event dropped",
+                                        cbError.javaClass.simpleName,
+                                    )
+                                }
+                            }
+                            continue
                         }
-                        continue
                     }
                     var capExceeded = false
                     synchronized(replyLock) {
@@ -293,14 +300,94 @@ internal class TorControlTransport(
 
         /** Bounded join for the old reader on teardown (audit #4). */
         private const val READER_JOIN_TIMEOUT_MS = 2_000L
+    }
+}
 
-        /**
-         * True when [line] is an async `650` reply to demultiplex now.
-         * Inside a `250+…` data block ([inMultilineData]) every line —
-         * including `650 ` circuit/stream entries — is body data and must
-         * go to the reply buffer verbatim (control audit #1).
-         */
-        internal fun isAsyncDemuxLine(line: String, inMultilineData: Boolean): Boolean =
-            !inMultilineData && (line.startsWith("650 ") || line.startsWith("650-"))
+/**
+ * Groups control-spec AsyncReply lines into ONE payload (control audit #5).
+ *
+ * Spec: `AsyncReply = *(MidReplyLine / DataReply) EndReplyLine` where a mid
+ * line is `650-…`, a data reply is `650+KEYWORD` … `.`, and the end line is
+ * `650 …`. The old per-line dispatch lost continuation kwargs and let a
+ * `650+` NOTICE fall into the sync reply buffer (or vanish), corrupting
+ * in-flight GETINFO parsing. Reader-thread-owned; not thread-safe.
+ *
+ * [accept] returns the payload to dispatch (null = none complete yet), and
+ * sets [lastConsumed] false when the line is not async at all (caller then
+ * treats it as sync-reply data).
+ */
+internal class AsyncReplyAssembler {
+    private val parts = mutableListOf<String>()
+    private var hasParts = false
+    private var dataKeyword: String? = null
+    private val dataLines = mutableListOf<String>()
+    private var awaitingEndLine = false
+
+    var lastConsumed: Boolean = false
+        private set
+
+    fun accept(line: String): String? {
+        lastConsumed = true
+        val keyword = dataKeyword
+        if (keyword != null) {
+            // Inside a 650+ data block: raw lines until "." terminator.
+            if (line == ".") {
+                val body = dataLines.joinToString("\n")
+                val text = if (body.isEmpty()) keyword else "$keyword $body"
+                dataKeyword = null
+                dataLines.clear()
+                return if (hasParts) {
+                    parts.add(text)
+                    null
+                } else {
+                    // Next line is the message's `650 OK` end line — consumed
+                    // silently by the awaitingEndLine branch below.
+                    awaitingEndLine = true
+                    text
+                }
+            }
+            if (dataLines.size < MAX_ASYNC_LINES) {
+                // Dot-unstuffing (spec CmdData), same as sync data blocks.
+                dataLines.add(if (line.startsWith(".")) line.substring(1) else line)
+            }
+            return null
+        }
+        if (awaitingEndLine) {
+            awaitingEndLine = false
+            if (line.startsWith("650 ")) return null // swallow the end line
+            // Malformed (end line missing): fall through and process normally.
+        }
+        return when {
+            line.startsWith("650+") -> {
+                dataKeyword = line.substring(4).trim()
+                dataLines.clear()
+                null
+            }
+            line.startsWith("650-") -> {
+                hasParts = true
+                if (parts.size < MAX_ASYNC_LINES) parts.add(line.substring(4))
+                null
+            }
+            line.startsWith("650 ") -> {
+                val text = line.substring(4)
+                if (hasParts) {
+                    parts.add(text)
+                    val joined = parts.joinToString(" ")
+                    parts.clear()
+                    hasParts = false
+                    joined
+                } else {
+                    text
+                }
+            }
+            else -> {
+                lastConsumed = false
+                null
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_ASYNC_LINES = 8_192
     }
 }
