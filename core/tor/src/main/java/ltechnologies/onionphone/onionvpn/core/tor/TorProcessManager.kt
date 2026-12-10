@@ -1139,6 +1139,9 @@ class TorProcessManager(
                 dnsPort = ports.torDnsPort,
                 preferences = preferences,
                 nativeLibraryDir = nativeLibraryDir.absolutePath,
+                // PID ownership tie (control audit #3): Tor dies with the app
+                // process, survives control-socket reconnects.
+                owningControllerPid = android.os.Process.myPid(),
             ),
         )
         if (TorBridgeConfig.isConfigured(preferences.torBridges)) {

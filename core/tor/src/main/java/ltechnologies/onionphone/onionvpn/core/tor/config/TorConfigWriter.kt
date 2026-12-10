@@ -72,6 +72,8 @@ object TorConfigWriter {
      * @param dnsPort Tor DNSPort (Automap)
      * @param preferences bridges, nodes, circuit dirtiness
      * @param nativeLibraryDir absolute path to extracted jniLibs (PT binaries); null skips auto-CTP
+     * @param owningControllerPid app PID for `__OwningControllerProcess` (control audit #3);
+     *        Tor exits when this process dies. 0 omits the line.
      */
     @Suppress("UNUSED_PARAMETER")
     fun write(
@@ -84,6 +86,7 @@ object TorConfigWriter {
         dnsPort: Int = TunnelEndpoints.TOR_DNS_PORT,
         preferences: TunnelPreferences = TunnelPreferences(),
         nativeLibraryDir: String? = null,
+        owningControllerPid: Int = 0,
     ): String {
         val torrc = buildString {
         appendLine("DataDirectory $dataDirectory")
@@ -146,6 +149,15 @@ object TorConfigWriter {
         appendLine("CookieAuthentication 1")
         appendLine("CookieAuthFile ${File(dataDirectory, COOKIE_FILE_NAME).absolutePath}")
         appendLine("ControlSocket ${File(dataDirectory, CONTROL_SOCKET_NAME).absolutePath}")
+        // PID-based ownership (control audit #3): Tor exits when the app
+        // process dies, but SURVIVES control-socket closes — the reconnect
+        // pipeline (ensureClassicControlConnected) reopens the socket on
+        // the still-running process. TAKEOWNERSHIP would instead kill Tor
+        // on every socket teardown (timeout/cap), contradicting that design.
+        // Never RESETCONF this away: PID polling is the lifetime tie.
+        if (owningControllerPid > 0) {
+            appendLine("__OwningControllerProcess $owningControllerPid")
+        }
 
         val geoIp = File(dataDirectory, GEOIP_FILE_NAME)
         val geoIp6 = File(dataDirectory, GEOIP6_FILE_NAME)

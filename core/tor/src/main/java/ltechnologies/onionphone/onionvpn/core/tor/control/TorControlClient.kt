@@ -32,7 +32,7 @@ import timber.log.Timber
  * Sequential connect pipeline (control-spec):
  * 1. Open ControlSocket (transport)
  * 2. AUTHENTICATE (cookie hex)
- * 3. TAKEOWNERSHIP + RESETCONF __OwningControllerProcess
+ * 3. (No TAKEOWNERSHIP — PID ownership via torrc `__OwningControllerProcess`; see [connect])
  * 4. USEFEATURE VERBOSE_NAMES then EXTENDED_EVENTS (always-on no-ops on modern Tor)
  * 5. SETEVENTS core → optional → PT (incremental; PT only if bridges)
  * 6. refreshBootstrap (minimal GETINFO)
@@ -87,8 +87,12 @@ class TorControlClient {
         transport.open(controlSocketPath)
 
         transport.command("AUTHENTICATE $cookieHex")
-        runCatching { transport.command("TAKEOWNERSHIP") }
-        runCatching { transport.command("RESETCONF __OwningControllerProcess") }
+        // NO TAKEOWNERSHIP (control audit #3): connection ownership would
+        // make Tor exit on every socket teardown (timeout/cap/write
+        // failure), contradicting reopen-on-same-process reconnect. The
+        // lifetime tie is PID-based instead: torrc carries
+        // __OwningControllerProcess <app pid> (TorConfigWriter), which Tor
+        // polls — it survives socket closes and dies with the app.
         // One feature per call — USEFEATURE is all-or-nothing on unknown names.
         runCatching { transport.command("USEFEATURE VERBOSE_NAMES") }
         runCatching { transport.command("USEFEATURE EXTENDED_EVENTS") }
@@ -137,7 +141,7 @@ class TorControlClient {
     /**
      * Closes the control channel.
      *
-     * @param sendShutdown when true and connected, issues SIGNAL SHUTDOWN (TAKEOWNERSHIP exit)
+     * @param sendShutdown when true and connected, issues SIGNAL SHUTDOWN
      */
     fun disconnect(sendShutdown: Boolean = true) {
         if (sendShutdown && transport.isOpen) {

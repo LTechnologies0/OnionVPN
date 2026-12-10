@@ -93,4 +93,13 @@ class TorConfigWriterTest {
         assertTrue(torrc.contains(TorConfigWriter.CONTROL_SOCKET_NAME))
         assertTrue(torrc.contains(TorConfigWriter.COOKIE_FILE_NAME))
     }
+
+    /** Control audit #3: PID ownership emitted only when a PID is supplied. */
+    @Test
+    fun owningControllerProcess_emittedOnlyWithPid() {
+        val withPid = TorConfigWriter.write(dataDirectory = "/tmp/tor", owningControllerPid = 4242)
+        assertTrue(withPid.contains("__OwningControllerProcess 4242"))
+        val without = TorConfigWriter.write(dataDirectory = "/tmp/tor")
+        assertFalse(without.contains("__OwningControllerProcess"))
+    }
 }
