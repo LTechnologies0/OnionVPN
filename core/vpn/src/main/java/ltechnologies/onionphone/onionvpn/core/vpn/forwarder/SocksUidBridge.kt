@@ -192,8 +192,12 @@ class SocksUidBridge(
                     reply(output, 0x02)
                     return
                 }
-                val user = TunnelEndpoints.socksUserForUid(uid)
-                val pass = TunnelEndpoints.socksPassForUid(uid)
+                // Snapshot the epoch ONCE: a NEWNYM bump between the two calls
+                // would join u{uid}-n1 with p{uid}-n2 and the sidecar would
+                // reject the mismatched pair.
+                val epoch = TunnelEndpoints.appSocksNymEpoch
+                val user = TunnelEndpoints.socksUserForUid(uid, epoch)
+                val pass = TunnelEndpoints.socksPassForUid(uid, epoch)
                 if (!torConnectSlots.tryAcquire()) {
                     VpnForwarderDebug.socksLog {
                         "SocksUidBridge CONNECT backlog full — reject"

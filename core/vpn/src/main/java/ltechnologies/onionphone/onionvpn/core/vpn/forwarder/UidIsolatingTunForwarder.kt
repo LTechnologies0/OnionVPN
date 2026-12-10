@@ -208,8 +208,11 @@ class UidIsolatingTunForwarder(
                 }
                 FirewallVerdict.ALLOW_TOR -> Unit
             }
-            val user = TunnelEndpoints.socksUserForUid(uid)
-            val pass = TunnelEndpoints.socksPassForUid(uid)
+            // Snapshot the epoch ONCE (see SocksUidBridge) so user/pass epochs
+            // cannot straddle a NEWNYM bump.
+            val epoch = TunnelEndpoints.appSocksNymEpoch
+            val user = TunnelEndpoints.socksUserForUid(uid, epoch)
+            val pass = TunnelEndpoints.socksPassForUid(uid, epoch)
             session = TcpTunSession(
                 key = key,
                 clientIp = meta.srcIp,

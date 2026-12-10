@@ -218,8 +218,9 @@ object TunnelEndpoints {
      * Global app SOCKS IsolationToken epoch. Bumped on NEWNYM (all planes) so
      * KeepAliveIsolateSOCKSAuth cannot reuse pre-NEWNYM identity.
      *
-     * Passwords stay deterministic (`p{uid}`, `resolver`, `check`) so the onionmasq
-     * SOCKS sidecar allowlist (`socks_auth_ok`) and C Tor IsolateSOCKSAuth agree.
+     * Passwords rotate with the epoch (`p{uid}-n{epoch}`) so the onionmasq
+     * SOCKS sidecar allowlist (`socks_auth_ok`) and C Tor IsolateSOCKSAuth
+     * agree on the current-epoch pair only.
      * Local forging of `u{uid}/p{uid}` is mitigated by SocksPolicy 127.0.0.1 +
      * [SocksUidBridge] peer-UID gate — not by password entropy.
      */
