@@ -142,11 +142,11 @@ class SocksAuthInjectingRelay(
                         return
                     }
                     client.soTimeout = handshakeTimeoutMs
-                    pipeViaUpstream(client, clientOut, destOrNull, pipe)
+                    serveRequest(client, clientOut, destOrNull, pipe)
                 }
                 Method.NO_AUTH -> {
                     val dest = readConnectRequest(clientIn)
-                    pipeViaUpstream(client, clientOut, dest, pipe)
+                    serveRequest(client, clientOut, dest, pipe)
                 }
             }
         } catch (error: Exception) {
@@ -154,6 +154,54 @@ class SocksAuthInjectingRelay(
         } finally {
             runCatching { client.close() }
         }
+    }
+
+    /**
+     * CONNECT → pipe upstream; Tor RESOLVE (0xF0) → resolve upstream and reply
+     * with the IP in BND.ADDR. Without the RESOLVE branch, OpenVPN-over-Tor
+     * remote pinning (`Socks5Client.resolve` on the Arti role port) always
+     * EOF'd at this relay and OpenVPN-over-Tor with hostname remotes was dead
+     * on the Arti plane.
+     */
+    private fun serveRequest(
+        client: Socket,
+        clientOut: DataOutputStream,
+        dest: Dest,
+        pipe: ThreadPoolExecutor,
+    ) {
+        if (dest.cmd == Socks5Client.CMD_RESOLVE) {
+            serveResolve(clientOut, dest.host)
+        } else {
+            pipeViaUpstream(client, clientOut, dest, pipe)
+        }
+    }
+
+    private fun serveResolve(clientOut: DataOutputStream, hostname: String) {
+        val addr = try {
+            Socks5Client(
+                proxyHost = upstreamHost,
+                proxyPort = upstreamPort.get(),
+                username = username,
+                password = password,
+                connectTimeoutMs = connectTimeoutMs,
+                handshakeTimeoutMs = handshakeTimeoutMs,
+            ).resolve(hostname)
+        } catch (e: Exception) {
+            Timber.d("SocksAuthInjectingRelay[$label] RESOLVE $hostname failed: ${e.message}")
+            runCatching {
+                clientOut.write(byteArrayOf(0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                clientOut.flush()
+            }
+            return
+        }
+        val raw = addr.address
+        clientOut.writeByte(0x05)
+        clientOut.writeByte(0x00)
+        clientOut.writeByte(0x00)
+        clientOut.writeByte(if (raw.size == 4) 0x01 else 0x04)
+        clientOut.write(raw)
+        clientOut.writeShort(0)
+        clientOut.flush()
     }
 
     private fun pipeViaUpstream(
@@ -249,7 +297,7 @@ class SocksAuthInjectingRelay(
         private const val MAX_PIPE_THREADS = 32
         private const val POST_AUTH_CONNECT_WAIT_MS = 500
 
-        data class Dest(val host: String, val port: Int)
+        data class Dest(val host: String, val port: Int, val cmd: Int = 0x01)
 
         /**
          * Prefer NO AUTH (OpenVPN); else USER/PASS (Java auth probe).
@@ -314,9 +362,9 @@ class SocksAuthInjectingRelay(
             val cmd = input.readUnsignedByte()
             input.readUnsignedByte() // RSV
             val atyp = input.readUnsignedByte()
-            if (reqVer != 0x05 || cmd != 0x01) {
-                throw IOException("SOCKS unsupported request ver=$reqVer cmd=$cmd")
-            }
+            // Drain DST.ADDR + DST.PORT per ATYP BEFORE validating VER/CMD:
+            // the stream stays well-framed for a REP reply, and Tor RESOLVE
+            // (CMD=0xF0, port 0) parses instead of dying at the cmd check.
             val host = when (atyp) {
                 0x01 -> {
                     val raw = ByteArray(4)
@@ -339,10 +387,28 @@ class SocksAuthInjectingRelay(
                 else -> throw IOException("SOCKS bad atyp=$atyp")
             }
             val port = input.readUnsignedShort()
-            if (!TorNetPolicy.isValidSocksDestination(host) || !TorNetPolicy.isValidPort(port)) {
-                throw IOException("SOCKS invalid destination $host:$port")
+            if (reqVer != 0x05) {
+                throw IOException("SOCKS unsupported request ver=$reqVer cmd=$cmd")
             }
-            return Dest(host, port)
+            return when (cmd) {
+                0x01 -> {
+                    if (!TorNetPolicy.isValidSocksDestination(host) ||
+                        !TorNetPolicy.isValidPort(port)
+                    ) {
+                        throw IOException("SOCKS invalid destination $host:$port")
+                    }
+                    Dest(host, port, cmd)
+                }
+                Socks5Client.CMD_RESOLVE -> {
+                    // Tor extension: hostname → IP. Port is 0 on the wire;
+                    // only meaningful for ATYP_DOMAINNAME destinations.
+                    if (atyp != 0x03 || !TorNetPolicy.isValidSocksDestination(host)) {
+                        throw IOException("SOCKS RESOLVE requires hostname destination")
+                    }
+                    Dest(host, 0, cmd)
+                }
+                else -> throw IOException("SOCKS unsupported request ver=$reqVer cmd=$cmd")
+            }
         }
 
         /** Full NO-AUTH + CONNECT for unit tests. */
