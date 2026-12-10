@@ -28,6 +28,7 @@ import ltechnologies.onionphone.onionvpn.core.tor.arti.ArtiRuntime
 import ltechnologies.onionphone.onionvpn.core.tor.config.TorBridgeConfig
 import ltechnologies.onionphone.onionvpn.core.tor.config.TorConfigWriter
 import ltechnologies.onionphone.onionvpn.core.tor.control.TorControlClient
+import ltechnologies.onionphone.onionvpn.core.tor.control.transport.TorControlTransport
 import ltechnologies.onionphone.onionvpn.core.tor.control.TorControlCompat
 import ltechnologies.onionphone.onionvpn.core.tor.control.catalog.TorControlCatalog
 import ltechnologies.onionphone.onionvpn.core.tor.control.model.TorControlStatus
@@ -1499,21 +1500,55 @@ class TorProcessManager(
 
     private fun startLogPump(proc: Process) {
         logThread = Thread {
+            val reader = proc.inputStream.bufferedReader()
             try {
-                proc.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach { line ->
-                        Timber.tag(LOG_TAG).d(line)
-                        onLogLine?.invoke(line)
+                while (!Thread.currentThread().isInterrupted) {
+                    val line = try {
+                        TorControlTransport.readLineBounded(reader, MAX_LOG_LINE_CHARS)
+                    } catch (e: IOException) {
+                        // Oversized line (torrc audit #8): readLineBounded
+                        // threw mid-line. Drain to end-of-line and keep
+                        // pumping — a dead pump fills Tor's 64KiB stderr
+                        // pipe and then stalls Tor itself on write.
+                        if (!skipLogLineRemainder(reader)) break
+                        continue
                     }
+                    if (line == null) break
+                    // Per-sink isolation (torrc audit #8): a throwing Timber
+                    // tree or onLogLine sink must never kill draining.
+                    runCatching { Timber.tag(LOG_TAG).d(line) }
+                    runCatching { onLogLine?.invoke(line) }
                 }
             } catch (_: Exception) {
                 // Process stopped.
+            } finally {
+                runCatching { reader.close() }
             }
         }.apply {
             name = "tor-log"
             isDaemon = true
             start()
         }
+    }
+
+    /**
+     * Torrc audit #8: after a bounded-read overflow, consume the remainder
+     * of the oversized line (bounded total skip) so the next read starts at
+     * a line boundary. Returns false at EOF/stream error (pump should exit).
+     */
+    private fun skipLogLineRemainder(reader: java.io.Reader): Boolean {
+        var skipped = 0
+        while (skipped < MAX_LOG_LINE_SKIP_CHARS) {
+            val c = try {
+                reader.read()
+            } catch (e: IOException) {
+                return false
+            }
+            if (c < 0) return false
+            skipped++
+            if (c == '\n'.code) return true
+        }
+        return true
     }
 
     private fun ensureExecutable(file: File) {
@@ -1772,6 +1807,11 @@ class TorProcessManager(
 
         /** Torrc audit #6: bound for the --verify-config preflight. */
         private const val TORRC_VERIFY_TIMEOUT_MS = 10_000L
+
+        /** Torrc audit #8: bound for a single Tor stderr log line. */
+        private const val MAX_LOG_LINE_CHARS = 8_192
+        /** Torrc audit #8: max remainder skipped per oversized log line. */
+        private const val MAX_LOG_LINE_SKIP_CHARS = 4 * 1024 * 1024
 
         /** Storage guard for streamed GeoIP files (legit files are a few MB at most). */
         private const val MAX_GEOIP_BYTES = 32L * 1024 * 1024
