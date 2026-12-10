@@ -23,6 +23,22 @@
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="https" />
         </intent>
+        <!-- Targeted visibility (API 30+ package filtering): Tor-native apps
+             whose UIDs must be detected for the Tor-over-Tor BYPASS list and
+             the ADB shell opt-in. Without these, getPackageUid throws
+             NameNotFoundException and the bypass silently no-ops. Mirrors
+             TorNativeAppUids.TOR_PACKAGE_CANDIDATES. QUERY_ALL_PACKAGES is
+             deliberately NOT declared (Play policy); non-launcher apps stay
+             invisible to enumeration, which fails closed (unknown label). -->
+        <package android:name="org.torproject.android" />
+        <package android:name="org.torproject.android.nightly" />
+        <package android:name="org.torproject.torbrowser" />
+        <package android:name="org.torproject.torbrowser_alpha" />
+        <package android:name="org.torproject.torbrowser_debug" />
+        <package android:name="org.torproject.torbrowser_nightly" />
+        <package android:name="org.torproject.torservices" />
+        <package android:name="org.torproject.vpn" />
+        <package android:name="com.android.shell" />
     </queries>
 
     <application

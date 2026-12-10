@@ -19,8 +19,11 @@ import timber.log.Timber
  *
  * Pattern used by NetGuard / RethinkDNS / OpenSnitch-on-Android:
  * 1. Well-known system UIDs (root, system, mediaserver, nobody, …)
- * 2. [PackageManager.getPackagesForUid] (needs [android.Manifest.permission.QUERY_ALL_PACKAGES]
- *    on API 30+ — already declared)
+ * 2. [PackageManager.getPackagesForUid] (API 30+ package-visibility filtered:
+ *    launcher apps via the manifest `<queries>` MAIN/LAUNCHER intent, Tor-native
+ *    apps and com.android.shell via explicit `<package>` queries — QUERY_ALL_PACKAGES
+ *    is deliberately not declared, so non-launcher apps may stay invisible and
+ *    simply resolve to an unconfident label; UID-based rules still apply)
  * 3. Reverse index from [PackageManager.getInstalledApplications] (covers visibility edge cases)
  * 4. [PackageManager.getNameForUid] sharedUserId / isolated fallback
  *
