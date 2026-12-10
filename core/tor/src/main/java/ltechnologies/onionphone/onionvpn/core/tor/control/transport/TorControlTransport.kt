@@ -100,11 +100,30 @@ internal class TorControlTransport(
                 replyLatch = latch
                 inMultilineData = false
             }
-            w.write(cmd)
-            w.write("\r\n")
-            w.flush()
-            if (!latch.await(30, TimeUnit.SECONDS)) {
-                failPending(IOException("control command timeout: $cmd"))
+            try {
+                w.write(cmd)
+                w.write("\r\n")
+                w.flush()
+            } catch (e: Exception) {
+                // Partial/failed write leaves framing unknown — tear down
+                // instead of letting the next command reuse a desynced stream.
+                closeQuietly()
+                throw e
+            }
+            val completed = try {
+                latch.await(30, TimeUnit.SECONDS)
+            } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+                closeQuietly()
+                throw IOException("control command interrupted: $cmd", e)
+            }
+            if (!completed) {
+                // The late reply is still coming. Abandoning it here while
+                // keeping the socket would let its lines be consumed as the
+                // NEXT command's reply (framing desync). Tear the stream
+                // down instead; callers reconnect via
+                // ensureClassicControlConnected (isConnected=false now).
+                closeQuietly()
                 throw IOException("control command timeout: $cmd")
             }
             synchronized(replyLock) {
@@ -120,14 +139,19 @@ internal class TorControlTransport(
     fun closeQuietly() {
         running.set(false)
         failPending(IOException("control disconnected"))
+        closeStreams()
+        readerThread?.interrupt()
+        readerThread = null
+    }
+
+    /** Closes writer/reader/socket and clears fields. Caller handles pending-reply state. */
+    private fun closeStreams() {
         runCatching { writer?.close() }
         runCatching { reader?.close() }
         runCatching { socket?.close() }
         writer = null
         reader = null
         socket = null
-        readerThread?.interrupt()
-        readerThread = null
     }
 
     private fun failPending(error: IOException) {
@@ -149,6 +173,7 @@ internal class TorControlTransport(
                         onAsyncPayload(line.substring(4))
                         continue
                     }
+                    var capExceeded = false
                     synchronized(replyLock) {
                         val buf = replyBuffer ?: return@synchronized
                         if (buf.size >= MAX_REPLY_LINES) {
@@ -157,6 +182,7 @@ internal class TorControlTransport(
                             replyLatch = null
                             replyBuffer = null
                             inMultilineData = false
+                            capExceeded = true
                             return@synchronized
                         }
                         if (TorControlReplyParser.isMultilineDataStart(line)) {
@@ -177,6 +203,18 @@ internal class TorControlTransport(
                             replyLatch?.countDown()
                             replyLatch = null
                         }
+                    }
+                    if (capExceeded) {
+                        // Rest of the oversized reply is still streaming:
+                        // dropping lines until the next command installs a
+                        // buffer would desync framing. Tear the stream down
+                        // (reconnect on next use); the waiting command was
+                        // already failed with the cap error above. Done
+                        // outside replyLock so closeStreams can't race it.
+                        Timber.w("Tor control reply exceeded cap — tearing down stream")
+                        running.set(false)
+                        closeStreams()
+                        break
                     }
                 }
             } catch (error: Exception) {
