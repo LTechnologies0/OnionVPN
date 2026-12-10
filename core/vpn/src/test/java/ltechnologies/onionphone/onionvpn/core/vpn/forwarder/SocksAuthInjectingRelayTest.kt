@@ -7,6 +7,7 @@ import java.io.DataOutputStream
 import java.io.IOException
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
@@ -83,6 +84,48 @@ class SocksAuthInjectingRelayTest {
             DataOutputStream(replyBuf),
         )
         assertTrue(replyBuf.toByteArray().contentEquals(byteArrayOf(0x01, 0x00)))
+    }
+
+    /** Data-plane LOW: private/non-routable literals are refused pre-CONNECT. */
+    @Test
+    fun blackholedLiteralDestination_truthTable() {
+        for (host in listOf(
+            "192.168.1.1", "10.0.0.5", "172.16.0.9", "127.0.0.1", "100.64.0.1",
+            "169.254.1.1", "203.0.113.10", "0.0.0.0", "::ffff:192.168.0.1",
+            "::", "::1", "fe80::1", "ff02::1", "fd00:8:8:8::2", "2001:db8::1",
+        )) {
+            assertTrue(
+                "must blackhole <$host>",
+                SocksAuthInjectingRelay.isBlackholedLiteralDestination(host),
+            )
+        }
+        for (host in listOf(
+            "93.184.216.34", "vpn.example.com", "10.192.0.5",
+            "::ffff:93.184.216.34", "2001:4860:4860::8888", "fd12:4e4b:6f6e::1",
+        )) {
+            assertFalse(
+                "must allow <$host>",
+                SocksAuthInjectingRelay.isBlackholedLiteralDestination(host),
+            )
+        }
+    }
+
+    /** Data-plane LOW (OPSEC): the reject message must not echo the destination. */
+    @Test
+    fun invalidDestinationMessageOmitsHost() {
+        val host = "bad host.example".toByteArray(Charsets.UTF_8)
+        val buf = ByteArrayOutputStream()
+        buf.write(byteArrayOf(0x05, 0x01, 0x00, 0x03, host.size.toByte()))
+        buf.write(host)
+        buf.write(byteArrayOf(0x01, 0xBB.toByte())) // port 443
+        val input = DataInputStream(ByteArrayInputStream(buf.toByteArray()))
+        try {
+            SocksAuthInjectingRelay.readConnectRequest(input)
+            fail("expected RequestRejected")
+        } catch (rejected: SocksAuthInjectingRelay.RequestRejected) {
+            assertEquals(0x02, rejected.rep)
+            assertFalse(rejected.message.orEmpty().contains("bad host"))
+        }
     }
 
     @Test

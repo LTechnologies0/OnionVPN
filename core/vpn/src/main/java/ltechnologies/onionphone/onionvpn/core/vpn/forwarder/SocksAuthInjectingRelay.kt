@@ -252,7 +252,12 @@ class SocksAuthInjectingRelay(
                 handshakeTimeoutMs = handshakeTimeoutMs,
             ).resolve(hostname)
         } catch (e: Exception) {
-            Timber.d("SocksAuthInjectingRelay[$label] RESOLVE $hostname failed: ${e.message}")
+            // OPSEC (data-plane LOW): never log the queried hostname or the
+            // exception message (echoes it) — length + REP + class only.
+            Timber.d(
+                "SocksAuthInjectingRelay[%s] RESOLVE failed len=%d rep=0x%02x err=%s",
+                label, hostname.length, upstreamRep(e), e.javaClass.simpleName,
+            )
             runCatching {
                 clientOut.write(
                     byteArrayOf(
@@ -288,6 +293,22 @@ class SocksAuthInjectingRelay(
         dest: Dest,
         pipe: ThreadPoolExecutor,
     ) {
+        // Literal-private defense in depth (data-plane LOW; parity with the
+        // PAC/SocksUid bridges): never burn an upstream circuit on a
+        // LAN/loopback/CGNAT/documentation literal. Mitigated today by the
+        // own-UID acceptPeer gate, but the check belongs at the CONNECT
+        // too — a future wiring change must not reopen the hole silently.
+        if (isBlackholedLiteralDestination(dest.host)) {
+            Timber.d(
+                "SocksAuthInjectingRelay[%s] reject blackholed literal CONNECT len=%d port=%d",
+                label, dest.host.length, dest.port,
+            )
+            runCatching {
+                clientOut.write(byteArrayOf(0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0))
+                clientOut.flush()
+            }
+            return
+        }
         var upstream: Socket? = null
         var pipeSlotsHeld = false
         try {
@@ -433,6 +454,42 @@ class SocksAuthInjectingRelay(
         data class Dest(val host: String, val port: Int, val cmd: Int = 0x01)
 
         /**
+         * True for IP-literal destinations that must never be CONNECTed
+         * upstream (data-plane LOW): IPv4 LAN/loopback/CGNAT/documentation
+         * ranges via [TorNetPolicy.mustBlackholeIpv4Destination], IPv4-mapped
+         * IPv6 equivalents, and non-routable IPv6 (unspecified, loopback,
+         * link-local, multicast, ULA, documentation). Hostnames return
+         * false (resolution happens upstream; rebinding is the upstream
+         * bridges' resolved-IP check). Tor Automap IPv6 (`fd12:…`) is
+         * excluded from the ULA rule — forwarding behavior there is
+         * unchanged.
+         */
+        internal fun isBlackholedLiteralDestination(host: String): Boolean {
+            TunnelEndpoints.parseIpv4Literal(host)?.let { ipInt ->
+                return TorNetPolicy.mustBlackholeIpv4Destination(ipInt)
+            }
+            val v6 = TunnelEndpoints.parseIpv6LiteralBytes(host) ?: return false
+            fun b(i: Int): Int = v6[i].toInt() and 0xff
+            // IPv4-mapped ::ffff:a.b.c.d — apply the IPv4 policy to the tail.
+            val mappedPrefix = (0 until 10).all { b(it) == 0 } && b(10) == 0xff && b(11) == 0xff
+            if (mappedPrefix) {
+                val ipInt = (b(12) shl 24) or (b(13) shl 16) or (b(14) shl 8) or b(15)
+                return TorNetPolicy.mustBlackholeIpv4Destination(ipInt)
+            }
+            if (v6.all { it == 0.toByte() }) return true // :: unspecified
+            if ((0 until 15).all { b(it) == 0 } && b(15) == 1) return true // ::1 loopback
+            if (b(0) == 0xff) return true // ff00::/8 multicast
+            if (b(0) == 0xfe && (b(1) and 0xc0) == 0x80) return true // fe80::/10 link-local
+            if ((b(0) and 0xfe) == 0xfc && !TunnelEndpoints.isAutomapVirtualIpv6(host)) {
+                return true // fc00::/7 ULA (non-Automap)
+            }
+            if (b(0) == 0x20 && b(1) == 0x01 && b(2) == 0x0d && b(3) == 0xb8) {
+                return true // 2001:db8::/32 documentation
+            }
+            return false
+        }
+
+        /**
          * Prefer NO AUTH (OpenVPN); else USER/PASS (Java auth probe).
          * Exposed for unit tests.
          */
@@ -533,7 +590,13 @@ class SocksAuthInjectingRelay(
                     if (!TorNetPolicy.isValidSocksDestination(host) ||
                         !TorNetPolicy.isValidPort(port)
                     ) {
-                        throw RequestRejected(0x02, "SOCKS invalid destination $host:$port")
+                        // OPSEC (data-plane LOW): destination host must not
+                        // reach logs via this message (it is logged verbatim
+                        // at the reject site) — length + port only.
+                        throw RequestRejected(
+                            0x02,
+                            "SOCKS invalid destination len=${host.length} port=$port",
+                        )
                     }
                     Dest(host, port, cmd)
                 }
