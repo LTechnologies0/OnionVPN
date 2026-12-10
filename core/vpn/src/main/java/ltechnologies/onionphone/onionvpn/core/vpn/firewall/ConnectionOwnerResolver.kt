@@ -202,13 +202,12 @@ class ConnectionOwnerResolver(context: Context) {
             file.bufferedReader().useLines { lines ->
                 lines.drop(1).forEach { line ->
                     val parts = line.trim().split(Regex("\\s+"))
-                    if (parts.size < 8) return@forEach
-                    val local = parts[1]
-                    val remote = parts[2]
-                    if (remote.equals(remoteHex, ignoreCase = true) &&
-                        (local.equals(localHex, ignoreCase = true) || info.isUdp)
-                    ) {
-                        return@useLines parts[7].toIntOrNull() ?: Process.INVALID_UID
+                    // Data tokens: sl local remote st tx:rx tr tm->when retrnsmt uid(8) ...
+                    // (tx:rx is one token — uid is [8], NOT [7]=retrnsmt. The old
+                    // [7] read returned ~always 0, silently disabling this fallback.)
+                    if (parts.size < 9) return@forEach
+                    if (procTupleMatches(localHex, remoteHex, parts[1], parts[2], info.isUdp)) {
+                        return@useLines parts[8].toIntOrNull() ?: Process.INVALID_UID
                     }
                 }
                 Process.INVALID_UID
@@ -233,13 +232,9 @@ class ConnectionOwnerResolver(context: Context) {
             file.bufferedReader().useLines { lines ->
                 lines.drop(1).forEach { line ->
                     val parts = line.trim().split(Regex("\\s+"))
-                    if (parts.size < 8) return@forEach
-                    val local = parts[1]
-                    val remote = parts[2]
-                    if (remote.equals(remoteHex, ignoreCase = true) &&
-                        (local.equals(localHex, ignoreCase = true) || info.isUdp)
-                    ) {
-                        return@useLines parts[7].toIntOrNull() ?: Process.INVALID_UID
+                    if (parts.size < 9) return@forEach // uid is token [8] (see resolveProcNet)
+                    if (procTupleMatches(localHex, remoteHex, parts[1], parts[2], info.isUdp)) {
+                        return@useLines parts[8].toIntOrNull() ?: Process.INVALID_UID
                     }
                 }
                 Process.INVALID_UID
@@ -289,5 +284,57 @@ class ConnectionOwnerResolver(context: Context) {
 
         fun isValidUid(uid: Int): Boolean =
             uid != Process.INVALID_UID && uid > 0
+
+        /**
+         * /proc/net/{tcp,udp}{,6} tuple match (data-plane M6).
+         *
+         * TCP: exact local+remote (connected sockets carry concrete tuples).
+         * UDP: local PORT must match, IPs must match when the proc entry is
+         * concrete, and a wildcard proc remote (bound-but-unconnected
+         * socket) is accepted on the port match alone. The old
+         * `remote match || isUdp` accepted ANY local port to the same
+         * remote — two apps' UDP/53 to one resolver cross-attributed to
+         * whichever proc entry came first (DENY bypass / false apply).
+         * Ephemeral ports are unique per socket, so port-anchored matching
+         * attributes correctly for connected and unconnected sockets alike.
+         */
+        internal fun procTupleMatches(
+            expectedLocal: String,
+            expectedRemote: String,
+            procLocal: String,
+            procRemote: String,
+            isUdp: Boolean,
+        ): Boolean {
+            if (!isUdp) {
+                return procLocal.equals(expectedLocal, ignoreCase = true) &&
+                    procRemote.equals(expectedRemote, ignoreCase = true)
+            }
+            val expLocalSep = expectedLocal.indexOf(':')
+            val procLocalSep = procLocal.indexOf(':')
+            if (expLocalSep < 0 || procLocalSep < 0) return false
+            val procLocalPort = procLocal.substring(procLocalSep + 1)
+            val expLocalPort = expectedLocal.substring(expLocalSep + 1)
+            if (!procLocalPort.equals(expLocalPort, ignoreCase = true)) return false
+            val procLocalIp = procLocal.substring(0, procLocalSep)
+            val expLocalIp = expectedLocal.substring(0, expLocalSep)
+            if (!isWildcardIp(procLocalIp) &&
+                !procLocalIp.equals(expLocalIp, ignoreCase = true)
+            ) {
+                return false
+            }
+            if (isWildcardEndpoint(procRemote)) return true
+            return procRemote.equals(expectedRemote, ignoreCase = true)
+        }
+
+        private fun isWildcardIp(ip: String): Boolean =
+            ip.isNotEmpty() && ip.all { it == '0' }
+
+        private fun isWildcardEndpoint(endpoint: String): Boolean {
+            val sep = endpoint.indexOf(':')
+            if (sep < 0) return false
+            val port = endpoint.substring(sep + 1)
+            return port.isNotEmpty() && port.all { it == '0' } &&
+                isWildcardIp(endpoint.substring(0, sep))
+        }
     }
 }
