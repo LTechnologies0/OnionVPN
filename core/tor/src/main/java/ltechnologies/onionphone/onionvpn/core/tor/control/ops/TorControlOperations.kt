@@ -95,7 +95,15 @@ internal class TorControlOperations(
     fun setDisableNetwork(disabled: Boolean): Result<Unit> = runCatching {
         Timber.i("SETCONF DisableNetwork=%s", if (disabled) 1 else 0)
         transport.command("SETCONF DisableNetwork=${if (disabled) 1 else 0}")
-        if (!disabled) setActive()
+        if (!disabled) {
+            // Audit #14: SIGNAL ACTIVE wakes Tor after DisableNetwork=0.
+            // Its result was discarded — success was reported while Tor
+            // could still be dormant. Propagate: callers retry the whole
+            // (idempotent) SETCONF+ACTIVE sequence.
+            setActive().getOrElse { e ->
+                throw IOException("DisableNetwork=0 set but SIGNAL ACTIVE failed", e)
+            }
+        }
         Unit
     }.onFailure { Timber.w(it, "setDisableNetwork(%s) failed", disabled) }
 
@@ -188,7 +196,9 @@ internal class TorControlOperations(
 
     fun extendNewCircuit(): Result<String> = runCatching {
         val lines = transport.command("EXTENDCIRCUIT 0")
-        lines.firstOrNull { it.startsWith("250 ") }?.substringAfter("EXTENDED ")?.trim().orEmpty()
+        // Audit #14: a parse miss previously returned success("") — the
+        // caller believed a circuit was extended when no id was acked.
+        parseExtendedCircuitId(lines)
     }.onFailure { Timber.w(it, "EXTENDCIRCUIT failed") }
 
     fun closeCircuit(id: String, ifUnused: Boolean = true): Result<Unit> = runCatching {
@@ -201,7 +211,7 @@ internal class TorControlOperations(
         // Tor often races: circuit already closed → 552 Unknown circuit.
         // Avoid the word "failed" (TunnelLogTree escalates it to Error).
         val msg = err.message.orEmpty()
-        if (msg.contains("Unknown circuit", ignoreCase = true) || msg.contains("552")) {
+        if (isUnknownCircuitMessage(msg)) {
             Timber.d(err, "CLOSECIRCUIT %s skipped (already gone)", id)
         } else {
             Timber.w(err, "CLOSECIRCUIT %s error", id)
@@ -229,14 +239,38 @@ internal class TorControlOperations(
         TorStatusListParser.parseStreamStatus(getInfo("stream-status"))
 
     fun closeBuiltCircuits(): Result<Int> = runCatching {
+        // Audit #14: count only acked closes. The old code swallowed each
+        // failure (runCatching{} discarded) and incremented closed anyway,
+        // reporting success for circuits Tor never confirmed closed.
+        // A 552/Unknown-circuit reply means the circuit is already gone —
+        // the goal state — and counts as closed; any other failure makes
+        // the aggregate a failure (after refresh) with truthful counts.
         var closed = 0
+        var failed = 0
+        var firstError: Throwable? = null
         listCircuits().forEach { circ ->
             if (circ.status == "BUILT" || circ.status == "EXTENDED" || circ.status == "GUARD_WAIT") {
-                runCatching { closeCircuit(circ.id, ifUnused = false).getOrThrow() }
-                closed++
+                val result = closeCircuit(circ.id, ifUnused = false)
+                if (result.isSuccess) {
+                    closed++
+                } else {
+                    val err = result.exceptionOrNull()
+                    if (isUnknownCircuitMessage(err?.message.orEmpty())) {
+                        closed++
+                    } else {
+                        failed++
+                        if (firstError == null) firstError = err
+                    }
+                }
             }
         }
         refreshInfo()
+        if (failed > 0) {
+            throw IOException(
+                "closeBuiltCircuits closed=$closed failed=$failed",
+                firstError,
+            )
+        }
         Timber.i("closeBuiltCircuits closed=%d", closed)
         closed
     }.onFailure { Timber.w(it, "closeBuiltCircuits failed") }
@@ -305,6 +339,27 @@ internal class TorControlOperations(
     companion object {
         /** Tor enforces ~10s between NEWNYM; pad slightly for clock skew. */
         const val NEWNYM_MIN_INTERVAL_MS = 10_500L
+
+        /**
+         * Extracts the circuit id from an EXTENDCIRCUIT reply (audit #14):
+         * `250 EXTENDED <CircuitID> [k=v]*`. Throws when the EXTENDED line
+         * or a valid id is absent — never an empty-string success.
+         */
+        internal fun parseExtendedCircuitId(lines: List<String>): String {
+            val line = lines.firstOrNull {
+                it.startsWith("250 EXTENDED ") || it == "250 EXTENDED" || it.startsWith("250-EXTENDED ")
+            } ?: throw IOException("EXTENDCIRCUIT reply missing EXTENDED line")
+            val rest = line.substringAfter("EXTENDED").trim()
+            val token = rest.substringBefore(' ').trim()
+            if (token.isEmpty()) {
+                throw IOException("EXTENDCIRCUIT reply missing circuit id")
+            }
+            return TorControlWire.requireCircuitOrStreamId(token, "CircuitID")
+        }
+
+        /** True when a CLOSECIRCUIT error means "already gone" (552). */
+        internal fun isUnknownCircuitMessage(message: String): Boolean =
+            message.contains("Unknown circuit", ignoreCase = true) || message.contains("552")
 
         /**
          * Single SETCONF for Entry/Exit/ExcludeNodes + StrictNodes

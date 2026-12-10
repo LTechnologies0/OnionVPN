@@ -730,23 +730,28 @@ class TorProcessManager(
                             IOException("DisableNetwork=1 failed — abort hard recover", e),
                         )
                     }
-                    control.setDisableNetwork(false)
-                    val retry = control.setDisableNetwork(false)
-                    if (!retry.isSuccess) {
-                        // Both attempts failed — throw so withTorDowntime's finally
-                        // keeps bridges paused (ok stays false) instead of unpausing
-                        // into a Tor that still has DisableNetwork=1. Fail-closed.
-                        throw IOException(
-                            "DisableNetwork=0 failed twice — Tor may still be offline",
-                            retry.exceptionOrNull(),
-                        )
+                    // Audit #14: attempt 1 result must gate the retry. The
+                    // previous flow discarded it, always retried, and on
+                    // retry-success returned Result.failure — which (a)
+                    // reported hard recovery as failed even when Tor was
+                    // re-enabled, and (b) skipped the SocksPort/DNSPort
+                    // readiness wait + ACTIVE/CLEARDNSCACHE below entirely
+                    // (unreachable), unpausing bridges into a listener-less
+                    // Tor. Correct flow: retry only on attempt-1 failure;
+                    // throw only if both fail (fail-closed: withTorDowntime
+                    // keeps bridges paused); any success FALLS THROUGH to
+                    // the readiness wait.
+                    val firstEnable = control.setDisableNetwork(false)
+                    if (!firstEnable.isSuccess) {
+                        val retry = control.setDisableNetwork(false)
+                        if (!retry.isSuccess) {
+                            throw IOException(
+                                "DisableNetwork=0 failed twice — Tor may still be offline",
+                                retry.exceptionOrNull(),
+                            )
+                        }
+                        Timber.w("DisableNetwork=0 recovered on retry")
                     }
-                    return@withTorDowntime Result.failure(
-                        IOException(
-                            "DisableNetwork=0 initially failed but recovered on retry",
-                            null,
-                        ),
-                    )
                     // Let SocksPort + DNSPort return before DNSCrypt resume + bridge unpause.
                     delay(SOCKS_AFTER_DISABLE_NETWORK_MS)
                     runtimePorts?.let { ports ->

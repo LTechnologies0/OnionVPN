@@ -1,7 +1,9 @@
 package ltechnologies.onionphone.onionvpn.core.tor.control.ops
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -56,5 +58,48 @@ class TorControlOperationsTest {
         assertThrows(Exception::class.java) {
             TorControlOperations.buildSetNodePrefsCommand("", "{de}${lf}{fr}", "")
         }
+    }
+
+    /** Audit #14: EXTENDCIRCUIT parse miss must fail, never success(""). */
+    @Test
+    fun parseExtendedCircuitId_cases() {
+        assertEquals(
+            "3",
+            TorControlOperations.parseExtendedCircuitId(listOf("250 EXTENDED 3")),
+        )
+        assertEquals(
+            "42",
+            TorControlOperations.parseExtendedCircuitId(
+                listOf("250 EXTENDED 42 BUILD_FLAGS=IS_INTERNAL"),
+            ),
+        )
+        // No EXTENDED line at all (e.g. bare 250 OK) -> fail.
+        assertThrows(Exception::class.java) {
+            TorControlOperations.parseExtendedCircuitId(listOf("250 OK"))
+        }
+        assertThrows(Exception::class.java) {
+            TorControlOperations.parseExtendedCircuitId(emptyList())
+        }
+        // EXTENDED with no id token -> fail.
+        assertThrows(Exception::class.java) {
+            TorControlOperations.parseExtendedCircuitId(listOf("250 EXTENDED"))
+        }
+        // Garbage id token -> fail closed via ID validation.
+        assertThrows(Exception::class.java) {
+            TorControlOperations.parseExtendedCircuitId(listOf("250 EXTENDED \$FP~name"))
+        }
+        // Body data lines must not be mistaken for the reply line.
+        assertThrows(Exception::class.java) {
+            TorControlOperations.parseExtendedCircuitId(listOf("517 EXTENDED 9"))
+        }
+    }
+
+    /** Audit #14: already-gone classification shared by close paths. */
+    @Test
+    fun isUnknownCircuitMessage_cases() {
+        assertTrue(TorControlOperations.isUnknownCircuitMessage("552 Unknown circuit"))
+        assertTrue(TorControlOperations.isUnknownCircuitMessage("unknown CIRCUIT 7"))
+        assertFalse(TorControlOperations.isUnknownCircuitMessage("timeout after 30000ms"))
+        assertFalse(TorControlOperations.isUnknownCircuitMessage(""))
     }
 }
