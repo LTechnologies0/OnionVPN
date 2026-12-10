@@ -4,6 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ltechnologies.onionphone.onionvpn.core.model.SocksJavaProxyAuth
@@ -257,11 +258,15 @@ object MoatCircumventionClient {
         }
     }
 
+    /** Single-entry client cache keyed by SOCKS port (displaced clients evicted). */
+    private val cachedHttpClient = AtomicReference<Pair<Int, OkHttpClient>?>(null)
+
     /** Always Tor SOCKS — refuse clearnet Moat (ISP + local MitM of bridge lines). */
     private fun httpClient(socksPort: Int?): OkHttpClient {
         val port = socksPort?.takeIf { it > 0 }
             ?: error("Tor SOCKS not ready — start the tunnel before requesting Moat bridges")
-        return OkHttpClient.Builder()
+        cachedHttpClient.get()?.takeIf { it.first == port }?.second?.let { return it }
+        val built = OkHttpClient.Builder()
             // Tor SocksTimeout anchor (120s): SOCKS CONNECT may build a cold
             // circuit for the full budget — sub-anchor connect/read timeouts
             // (30s/60s) false-failed slow-but-healthy circuits. callTimeout
@@ -274,6 +279,17 @@ object MoatCircumventionClient {
             .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress(TunnelEndpoints.LOOPBACK, port)))
             .dns(TorSocksDns)
             .build()
+        val prev = cachedHttpClient.getAndSet(port to built)
+        if (prev != null && prev.first != port) {
+            evictQuietly(prev.second)
+        }
+        return built
+    }
+
+    /** Release a displaced client's pooled connections + dispatcher threads. */
+    private fun evictQuietly(client: OkHttpClient) {
+        runCatching { client.connectionPool.evictAll() }
+        runCatching { client.dispatcher.executorService.shutdown() }
     }
 
     /**

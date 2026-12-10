@@ -29,6 +29,7 @@ import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import ltechnologies.onionphone.onionvpn.core.vpn.forwarder.HandshakeDeadline
 import ltechnologies.onionphone.onionvpn.core.vpn.forwarder.Socks5Client
 import ltechnologies.onionphone.onionvpn.core.model.net.SecureTorHttp.applyTorClientHardening
+import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -83,6 +84,17 @@ class SocksDnsBootstrapRelay(
     /** Live TCP/upstream sockets — closed by [stop] so blocked reads unblock (interrupt alone cannot). */
     private val liveSockets = java.util.Collections.newSetFromMap(
         java.util.concurrent.ConcurrentHashMap<Socket, Boolean>(),
+    )
+    /**
+     * Shared across per-query OkHttp clients (each needs its own
+     * deadline-derived callTimeout, so clients cannot be cached whole):
+     * warm TLS connections survive between queries instead of a fresh
+     * pool + handshake per DoH endpoint attempt. Evicted in [stop].
+     */
+    private val dohConnectionPool = ConnectionPool(
+        maxIdleConnections = 5,
+        keepAliveDuration = 5,
+        TimeUnit.MINUTES,
     )
 
     fun start() {
@@ -168,6 +180,9 @@ class SocksDnsBootstrapRelay(
         runCatching { pool.awaitTermination(2, TimeUnit.SECONDS) }
         liveSockets.forEach { runCatching { it.close() } }
         liveSockets.clear()
+        // Close idle pooled DoH connections (in-flight execute() calls are
+        // bounded by their per-attempt callTimeout and finish on their own).
+        runCatching { dohConnectionPool.evictAll() }
     }
 
     /**
@@ -443,6 +458,7 @@ class SocksDnsBootstrapRelay(
             val client = OkHttpClient.Builder()
                 .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress(socksHost, socksPort)))
                 .dns(BootstrapTorSocksDns)
+                .connectionPool(dohConnectionPool)
                 .connectTimeout(20, TimeUnit.SECONDS)
                 .readTimeout(25, TimeUnit.SECONDS)
                 .writeTimeout(20, TimeUnit.SECONDS)

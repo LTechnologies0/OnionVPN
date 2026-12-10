@@ -405,9 +405,20 @@ class DomainReputationRepository @Inject constructor(
                 .callTimeout(120, TimeUnit.SECONDS)
                 .applyTorClientHardening()
                 .build()
-                .also { cachedHttpClient.set(probePort to it) }
+                .also { newClient ->
+                    val prev = cachedHttpClient.getAndSet(probePort to newClient)
+                    if (prev != null && prev.first != probePort) {
+                        evictQuietly(prev.second)
+                    }
+                }
         Timber.i("Domain reputation download via Tor probe SOCKS :%d", probePort)
         return HttpTransport(client, viaTor = true, socksPort = probePort)
+    }
+
+    /** Release a displaced cached client's pooled connections + dispatcher threads. */
+    private fun evictQuietly(client: OkHttpClient) {
+        runCatching { client.connectionPool.evictAll() }
+        runCatching { client.dispatcher.executorService.shutdown() }
     }
 
     /** Rename pre-unified HaGeZi cache files once. */
