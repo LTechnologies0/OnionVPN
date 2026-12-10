@@ -53,6 +53,27 @@ object TorConfigWriter {
     const val GEOIP6_MIN_BYTES = 50_000L
 
     /**
+     * Shared C-Tor circuit-timing bounds (torrc audit #4). ONE range used
+     * by the torrc writer, live SETCONF, Arti dirtiness clamps, and the
+     * settings UI. Previously: UI allowed 10/60–86400, live SETCONF
+     * clamped to 3600/7200, torrc emitted raw prefs — the same stored
+     * value behaved three ways depending on which path applied it.
+     * (Verified on host Tor 0.4.9.16: Tor accepts wide ranges and
+     * self-raises tiny dirtiness, so these bounds are app policy, not
+     * Tor requirements.) Arti prediction_lifetime keeps its own mapping.
+     */
+    const val NEW_CIRCUIT_PERIOD_MIN_SEC = 10
+    const val NEW_CIRCUIT_PERIOD_MAX_SEC = 3_600
+    const val MAX_CIRCUIT_DIRTINESS_MIN_SEC = 60
+    const val MAX_CIRCUIT_DIRTINESS_MAX_SEC = 7_200
+
+    fun coerceNewCircuitPeriodSec(sec: Int): Int =
+        sec.coerceIn(NEW_CIRCUIT_PERIOD_MIN_SEC, NEW_CIRCUIT_PERIOD_MAX_SEC)
+
+    fun coerceMaxCircuitDirtinessSec(sec: Int): Int =
+        sec.coerceIn(MAX_CIRCUIT_DIRTINESS_MIN_SEC, MAX_CIRCUIT_DIRTINESS_MAX_SEC)
+
+    /**
      * Full SOCKS isolation (DestAddr+DestPort) — probes / DNSCrypt only.
      * Apps use [SOCKS_ISOLATION_APPS] to avoid circuit storms.
      */
@@ -103,6 +124,15 @@ object TorConfigWriter {
         // fail closed rather than emit a broken torrc.
         requireNoTorrcHazards(dataDirectory, "DataDirectory")
         nativeLibraryDir?.let { requireNoTorrcHazards(it, "nativeLibraryDir") }
+        // Torrc audit #4: ports are interpolated into listener lines; the
+        // allocator guarantees range+distinctness today — assert at the
+        // sink so a future caller bug fails the start instead of emitting
+        // an unbindable/aliased torrc. (httpTunnelPort is unused.)
+        val listenerPorts = listOf(socksPort, dnsCryptSocksPort, probeSocksPort, openVpnSocksPort, dnsPort)
+        require(listenerPorts.all { it in 1..65535 }) { "torrc listener port out of range: $listenerPorts" }
+        require(listenerPorts.distinct().size == listenerPorts.size) {
+            "torrc listener ports must be distinct: $listenerPorts"
+        }
         val torrc = buildString {
         appendLine("DataDirectory $dataDirectory")
         appendLine("ClientOnly 1")
@@ -240,8 +270,10 @@ object TorConfigWriter {
         appendLine("WarnPlaintextPorts 23,109,110,143")
         appendLine("RejectPlaintextPorts 23,109")
 
-        appendLine("NewCircuitPeriod ${preferences.torNewCircuitPeriodSec}")
-        appendLine("MaxCircuitDirtiness ${preferences.torMaxCircuitDirtinessSec}")
+        // Torrc audit #4: coerce at the sink (was raw prefs — a corrupted
+        // DataStore int reached Tor unclamped and disagreed with live apply).
+        appendLine("NewCircuitPeriod ${coerceNewCircuitPeriodSec(preferences.torNewCircuitPeriodSec)}")
+        appendLine("MaxCircuitDirtiness ${coerceMaxCircuitDirtinessSec(preferences.torMaxCircuitDirtinessSec)}")
 
         val bridgeBlock = TorBridgeConfig.torrcFragment(
             bridgeText = preferences.torBridges,

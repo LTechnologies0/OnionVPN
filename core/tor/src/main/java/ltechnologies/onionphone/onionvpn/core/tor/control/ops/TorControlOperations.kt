@@ -2,6 +2,7 @@ package ltechnologies.onionphone.onionvpn.core.tor.control.ops
 
 import java.io.IOException
 import ltechnologies.onionphone.onionvpn.core.model.observability.OpTrace
+import ltechnologies.onionphone.onionvpn.core.tor.config.TorConfigWriter
 import ltechnologies.onionphone.onionvpn.core.tor.control.catalog.TorControlCatalog
 import ltechnologies.onionphone.onionvpn.core.tor.control.model.TorCircuitInfo
 import ltechnologies.onionphone.onionvpn.core.tor.control.model.TorStreamInfo
@@ -112,8 +113,9 @@ internal class TorControlOperations(
         maxCircuitDirtinessSec: Int,
         newCircuitPeriodSec: Int,
     ): Result<Unit> = runCatching {
-        val dirt = maxCircuitDirtinessSec.coerceIn(60, 7_200)
-        val period = newCircuitPeriodSec.coerceIn(10, 3_600)
+        // Torrc audit #4: shared bounds with torrc writer + UI.
+        val dirt = TorConfigWriter.coerceMaxCircuitDirtinessSec(maxCircuitDirtinessSec)
+        val period = TorConfigWriter.coerceNewCircuitPeriodSec(newCircuitPeriodSec)
         Timber.i("SETCONF MaxCircuitDirtiness=%d NewCircuitPeriod=%d", dirt, period)
         transport.command("SETCONF MaxCircuitDirtiness=$dirt NewCircuitPeriod=$period")
         Unit

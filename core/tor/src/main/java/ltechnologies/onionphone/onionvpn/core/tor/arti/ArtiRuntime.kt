@@ -10,6 +10,7 @@ import ltechnologies.onionphone.onionvpn.core.model.TunnelRuntimePorts
 import ltechnologies.onionphone.onionvpn.core.model.observability.OpTrace
 import ltechnologies.onionphone.onionvpn.core.model.stability.ProcessLogLevel
 import ltechnologies.onionphone.onionvpn.core.tor.config.TorBridgeConfig
+import ltechnologies.onionphone.onionvpn.core.tor.config.TorConfigWriter
 import ltechnologies.onionphone.onionvpn.core.tor.lifecycle.TorReadiness
 import org.torproject.arti.ArtiControlNative
 import org.torproject.arti.ArtiMobileNative
@@ -148,7 +149,7 @@ internal class ArtiRuntime(
         val pred = artiPredictionLifetimeSec(preferences.torNewCircuitPeriodSec)
         val liveApplied = controlApi &&
             ArtiControlNative.applyCircuitTiming(
-                preferences.torMaxCircuitDirtinessSec.coerceIn(60, 7_200),
+                TorConfigWriter.coerceMaxCircuitDirtinessSec(preferences.torMaxCircuitDirtinessSec),
                 pred,
             )
         if (controlApi) {
@@ -180,7 +181,7 @@ internal class ArtiRuntime(
      * [predictionLifetimeSec] is the UI/C-Tor NewCircuitPeriod; Arti gets a floored value.
      */
     fun writeCircuitTimingPref(maxDirtinessSec: Int, predictionLifetimeSec: Int = maxDirtinessSec) {
-        val dirt = maxDirtinessSec.coerceIn(60, 7_200)
+        val dirt = TorConfigWriter.coerceMaxCircuitDirtinessSec(maxDirtinessSec)
         val pred = artiPredictionLifetimeSec(predictionLifetimeSec)
         val f = File(stateDirectory, TIMING_FILE_NAME)
         runCatching {
@@ -224,7 +225,7 @@ internal class ArtiRuntime(
      * Returns false when Ext API absent (stock AAR) — caller should treat as record-only.
      */
     fun applyCircuitTimingLive(maxDirtinessSec: Int, predictionLifetimeSec: Int): Boolean {
-        val dirt = maxDirtinessSec.coerceIn(60, 7_200)
+        val dirt = TorConfigWriter.coerceMaxCircuitDirtinessSec(maxDirtinessSec)
         // Do NOT map C Tor NewCircuitPeriod → Arti prediction_lifetime 1:1.
         // Arti's default is ~1h (how long to keep preemptive circuits for a port).
         // Feeding 30–180s thrashs preemptive builds and feels like a bandwidth cap.
@@ -407,7 +408,7 @@ internal class ArtiRuntime(
         val pt = runCatching {
             resolveManagedPtPath(preferences.torBridges)?.name
         }.getOrNull().orEmpty()
-        val dirt = preferences.torMaxCircuitDirtinessSec.coerceIn(60, 7_200)
+        val dirt = TorConfigWriter.coerceMaxCircuitDirtinessSec(preferences.torMaxCircuitDirtinessSec)
         val newCirc = preferences.torNewCircuitPeriodSec.coerceIn(10, 86_400)
         val controlApi = ArtiControlNative.controlApiVersion()
         val exitCc = singleExitCountryOrNull(preferences.torExitNodes).orEmpty()

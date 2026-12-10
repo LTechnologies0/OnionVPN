@@ -59,6 +59,7 @@ import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import ltechnologies.onionphone.onionvpn.core.model.TunnelPreferences
 import ltechnologies.onionphone.onionvpn.core.model.VpnAppRoutingMode
 import ltechnologies.onionphone.onionvpn.core.tor.config.TorBridgeConfig
+import ltechnologies.onionphone.onionvpn.core.tor.config.TorConfigWriter
 import ltechnologies.onionphone.onionvpn.core.vpn.OnionVpnService
 import ltechnologies.onionphone.onionvpn.core.vpn.firewall.FirewallBridge
 import ltechnologies.onionphone.onionvpn.core.vpn.forwarder.TunDataPlaneFactory
@@ -1440,8 +1441,14 @@ fun SettingsScreen(
                 value = local.torNewCircuitPeriodSec.toString(),
                 onValueChange = {
                     it.toIntOrNull()?.let { v ->
-                        val min = if (artiTiming) 3_600 else 10
-                        local = local.copy(torNewCircuitPeriodSec = v.coerceIn(min, 86_400))
+                        // Torrc audit #4: shared bounds with torrc/live apply.
+                        // Arti prediction_lifetime keeps its own 3600..86400 map.
+                        val coerced = if (artiTiming) {
+                            v.coerceIn(3_600, 86_400)
+                        } else {
+                            TorConfigWriter.coerceNewCircuitPeriodSec(v)
+                        }
+                        local = local.copy(torNewCircuitPeriodSec = coerced)
                     }
                 },
                 label = {
@@ -1470,7 +1477,11 @@ fun SettingsScreen(
                 value = local.torMaxCircuitDirtinessSec.toString(),
                 onValueChange = {
                     it.toIntOrNull()?.let { v ->
-                        local = local.copy(torMaxCircuitDirtinessSec = v.coerceIn(60, 86_400))
+                        // Torrc audit #4: shared bounds with torrc/live apply.
+                        local = local.copy(
+                            torMaxCircuitDirtinessSec =
+                                TorConfigWriter.coerceMaxCircuitDirtinessSec(v),
+                        )
                     }
                 },
                 label = {

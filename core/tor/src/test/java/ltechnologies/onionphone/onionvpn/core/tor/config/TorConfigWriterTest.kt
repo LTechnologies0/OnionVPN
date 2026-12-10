@@ -203,6 +203,53 @@ class TorConfigWriterTest {
         }
     }
 
+    /** Torrc audit #4: timing prefs coerced to shared bounds at the sink. */
+    @Test
+    fun circuitTiming_coercedToSharedBounds() {
+        val high = TorConfigWriter.write(
+            dataDirectory = "/tmp/tor",
+            preferences = TunnelPreferences(
+                torNewCircuitPeriodSec = 86_400,
+                torMaxCircuitDirtinessSec = 86_400,
+            ),
+        )
+        assertTrue(high.contains("NewCircuitPeriod 3600"))
+        assertTrue(high.contains("MaxCircuitDirtiness 7200"))
+
+        val low = TorConfigWriter.write(
+            dataDirectory = "/tmp/tor",
+            preferences = TunnelPreferences(
+                torNewCircuitPeriodSec = 0,
+                torMaxCircuitDirtinessSec = -5,
+            ),
+        )
+        assertTrue(low.contains("NewCircuitPeriod 10"))
+        assertTrue(low.contains("MaxCircuitDirtiness 60"))
+
+        assertEquals(3_600, TorConfigWriter.coerceNewCircuitPeriodSec(86_400))
+        assertEquals(10, TorConfigWriter.coerceNewCircuitPeriodSec(1))
+        assertEquals(7_200, TorConfigWriter.coerceMaxCircuitDirtinessSec(999_999))
+        assertEquals(60, TorConfigWriter.coerceMaxCircuitDirtinessSec(0))
+    }
+
+    /** Torrc audit #4: listener ports must be in range and distinct. */
+    @Test
+    fun write_portValidation() {
+        assertThrows(IllegalArgumentException::class.java) {
+            TorConfigWriter.write(dataDirectory = "/tmp/tor", socksPort = 0)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            TorConfigWriter.write(dataDirectory = "/tmp/tor", socksPort = 70_000)
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            TorConfigWriter.write(
+                dataDirectory = "/tmp/tor",
+                socksPort = 1111,
+                dnsCryptSocksPort = 1111,
+            )
+        }
+    }
+
     /** Control audit #3: PID ownership emitted only when a PID is supplied. */
     @Test
     fun owningControllerProcess_emittedOnlyWithPid() {
