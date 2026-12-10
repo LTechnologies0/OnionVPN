@@ -267,9 +267,11 @@ internal class OpenVpnAndroidManagement(
             val pair = createPacketSocketPair()
             val ours = pair[0]
             val theirs = pair[1]
-            val fdtosend = FileDescriptor()
-            reflectSetInt(fdtosend, theirs.fd)
-            sock.setFileDescriptorsForSend(arrayOf(fdtosend))
+            // `theirs` is a ParcelFileDescriptor — send its public
+            // fileDescriptor directly. (Fabricating a bare FileDescriptor via
+            // hidden-API setInt\$ reflection can be blocked at targetSdk 37,
+            // which would fail OPENTUN and Via-OVPN entirely.)
+            sock.setFileDescriptorsForSend(arrayOf(theirs.fileDescriptor))
             writeCmd(sock, "needok 'OPENTUN' ok\n")
             // Prevent re-sending the same FD on every subsequent write (ics-openvpn quirk).
             sock.setFileDescriptorsForSend(null)
@@ -313,7 +315,6 @@ internal class OpenVpnAndroidManagement(
     }
 
     companion object {
-        private var setIntMethod: Method? = null
         private var getIntMethod: Method? = null
 
         /**
@@ -401,16 +402,6 @@ internal class OpenVpnAndroidManagement(
                 (line.contains(",AUTH_FAILED") ||
                     line.contains(",EXITING,") ||
                     CONTROL_NOT_READY.any { line.contains(it) })
-
-        private fun reflectSetInt(fd: FileDescriptor, value: Int) {
-            val m = setIntMethod ?: FileDescriptor::class.java
-                .getDeclaredMethod("setInt$", Int::class.javaPrimitiveType)
-                .also {
-                    it.isAccessible = true
-                    setIntMethod = it
-                }
-            m.invoke(fd, value)
-        }
 
         private fun reflectGetInt(fd: FileDescriptor): Int {
             val m = getIntMethod ?: FileDescriptor::class.java
