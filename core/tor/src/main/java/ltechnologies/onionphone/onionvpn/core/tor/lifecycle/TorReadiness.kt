@@ -7,6 +7,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.SecureRandom
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import ltechnologies.onionphone.onionvpn.core.model.TunnelRuntimePorts
 import ltechnologies.onionphone.onionvpn.core.model.observability.OpTrace
@@ -29,6 +30,8 @@ import timber.log.Timber
  * (Arti stock dns-proxy is UDP-only; OnionVPN binds a TCP DNS adapter on the same port).
  */
 object TorReadiness {
+    private val txidRandom = SecureRandom()
+
     /** TCP connect to loopback SOCKS. Throws on failure. */
     fun assertSocksReady(port: Int, timeoutMs: Int = 800) {
         Timber.v("SOCKS readiness probe :%d timeoutMs=%d", port, timeoutMs)
@@ -58,16 +61,21 @@ object TorReadiness {
         try {
             DatagramSocket(0, InetAddress.getByName(TunnelEndpoints.LOOPBACK)).use { socket ->
                 socket.soTimeout = timeoutMs
-                socket.send(
-                    DatagramPacket(
-                        MINIMAL_DNS_QUERY,
-                        MINIMAL_DNS_QUERY.size,
-                        InetAddress.getByName(TunnelEndpoints.LOOPBACK),
-                        port,
-                    ),
-                )
+                val target = InetAddress.getByName(TunnelEndpoints.LOOPBACK)
+                // Connected UDP: kernel filters to the DNSPort peer (and surfaces
+                // ICMP errors), so a local app cannot answer on the probe port.
+                socket.connect(target, port)
+                val query = minimalQueryWithRandomId()
+                socket.send(DatagramPacket(query, query.size, target, port))
                 val response = DatagramPacket(ByteArray(512), 512)
                 socket.receive(response)
+                val data = response.data
+                if (response.length < 12 ||
+                    data[0] != query[0] || data[1] != query[1] ||
+                    (data[2].toInt() and 0x80) == 0
+                ) {
+                    throw IllegalStateException("DNSPort UDP answer TXID/QR mismatch")
+                }
             }
         } catch (e: Exception) {
             Timber.d(e, "DNSPort UDP not ready :%d", port)
@@ -88,10 +96,10 @@ object TorReadiness {
             Socket().use { socket ->
                 socket.connect(InetSocketAddress(TunnelEndpoints.LOOPBACK, port), timeoutMs.coerceAtLeast(500))
                 socket.soTimeout = timeoutMs
-                // Do not close stream wrappers — that closes the Socket before the answer.
+                val query = minimalQueryWithRandomId()
                 val out = DataOutputStream(socket.getOutputStream())
-                out.writeShort(MINIMAL_DNS_QUERY.size)
-                out.write(MINIMAL_DNS_QUERY)
+                out.writeShort(query.size)
+                out.write(query)
                 out.flush()
                 val inp = DataInputStream(socket.getInputStream())
                 val len = inp.readUnsignedShort()
@@ -100,8 +108,10 @@ object TorReadiness {
                 }
                 val resp = ByteArray(len)
                 inp.readFully(resp)
-                if (resp[0] != MINIMAL_DNS_QUERY[0] || resp[1] != MINIMAL_DNS_QUERY[1]) {
-                    throw IllegalStateException("DNS TCP answer TXID mismatch")
+                if (resp[0] != query[0] || resp[1] != query[1] ||
+                    (resp[2].toInt() and 0x80) == 0
+                ) {
+                    throw IllegalStateException("DNS TCP answer TXID/QR mismatch")
                 }
             }
         } catch (e: Exception) {
@@ -163,6 +173,14 @@ object TorReadiness {
         assertSocksPortsReady(ports)
         assertDnsPortReady(ports.torDnsPort)
         OpTrace.info("tor", "all Tor listeners ready")
+    }
+
+    private fun minimalQueryWithRandomId(): ByteArray {
+        val id = txidRandom.nextInt(0x10000)
+        return MINIMAL_DNS_QUERY.copyOf().also {
+            it[0] = (id shr 8).toByte()
+            it[1] = id.toByte()
+        }
     }
 
     private val MINIMAL_DNS_QUERY = byteArrayOf(

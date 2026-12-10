@@ -8,6 +8,7 @@ import java.net.InetSocketAddress
 import java.net.PortUnreachableException
 import java.net.Socket
 import java.net.SocketTimeoutException
+import java.security.SecureRandom
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import timber.log.Timber
 
@@ -20,6 +21,10 @@ import timber.log.Timber
  * timeouts can explain *why* the stub was not ready.
  */
 internal object DnsCryptReadiness {
+    private val txidRandom = SecureRandom()
+
+    private fun randomTxid(): Int = txidRandom.nextInt(0x10000)
+
     /** TCP connect to loopback stub. */
     fun probeLocalTcp(port: Int): Boolean = try {
         Socket().use { socket ->
@@ -35,18 +40,18 @@ internal object DnsCryptReadiness {
     fun probeLocalDns(port: Int): Boolean = try {
         DatagramSocket(0, InetAddress.getByName(TunnelEndpoints.LOOPBACK)).use { socket ->
             socket.soTimeout = 1_000
-            val query = wwwExampleQuery(id = 1)
-            socket.send(
-                DatagramPacket(
-                    query,
-                    query.size,
-                    InetAddress.getByName(TunnelEndpoints.LOOPBACK),
-                    port,
-                ),
-            )
+            val target = InetAddress.getByName(TunnelEndpoints.LOOPBACK)
+            socket.connect(target, port)
+            val txid = randomTxid()
+            val query = wwwExampleQuery(id = txid)
+            socket.send(DatagramPacket(query, query.size, target, port))
             val response = DatagramPacket(ByteArray(512), 512)
             socket.receive(response)
-            response.length > 0
+            val data = response.data
+            response.length >= 12 &&
+                (data[0].toInt() and 0xff) == (txid shr 8) &&
+                (data[1].toInt() and 0xff) == (txid and 0xff) &&
+                (data[2].toInt() and 0x80) != 0
         }
     } catch (error: Exception) {
         logProbe("udp-listen", port, error)
@@ -59,18 +64,14 @@ internal object DnsCryptReadiness {
     fun probeResolvesExample(port: Int): Boolean = try {
         DatagramSocket(0, InetAddress.getByName(TunnelEndpoints.LOOPBACK)).use { socket ->
             socket.soTimeout = 3_000
-            val query = exampleComQuery(id = 2)
-            socket.send(
-                DatagramPacket(
-                    query,
-                    query.size,
-                    InetAddress.getByName(TunnelEndpoints.LOOPBACK),
-                    port,
-                ),
-            )
+            val target = InetAddress.getByName(TunnelEndpoints.LOOPBACK)
+            socket.connect(target, port)
+            val txid = randomTxid()
+            val query = exampleComQuery(id = txid)
+            socket.send(DatagramPacket(query, query.size, target, port))
             val response = DatagramPacket(ByteArray(512), 512)
             socket.receive(response)
-            isSuccessfulAResponse(response.data, response.length)
+            isSuccessfulAResponse(response.data, response.length, txid)
         }
     } catch (error: Exception) {
         logProbe("udp-upstream", port, error)
@@ -87,7 +88,8 @@ internal object DnsCryptReadiness {
             socket.connect(InetSocketAddress(TunnelEndpoints.LOOPBACK, port), 3_000)
             val out = java.io.DataOutputStream(socket.getOutputStream())
             val inp = java.io.DataInputStream(socket.getInputStream())
-            val query = exampleComQuery(id = 3)
+            val txid = randomTxid()
+            val query = exampleComQuery(id = txid)
             out.writeShort(query.size)
             out.write(query)
             out.flush()
@@ -95,15 +97,18 @@ internal object DnsCryptReadiness {
             if (len < 12 || len > 4_096) return false
             val buf = ByteArray(len)
             inp.readFully(buf)
-            isSuccessfulAResponse(buf, buf.size)
+            isSuccessfulAResponse(buf, buf.size, txid)
         }
     } catch (error: Exception) {
         logProbe("tcp-upstream", port, error)
         false
     }
 
-    private fun isSuccessfulAResponse(data: ByteArray, length: Int): Boolean =
+    private fun isSuccessfulAResponse(data: ByteArray, length: Int, expectedTxid: Int): Boolean =
         length > 12 &&
+            (data[0].toInt() and 0xff) == (expectedTxid shr 8) &&
+            (data[1].toInt() and 0xff) == (expectedTxid and 0xff) &&
+            (data[2].toInt() and 0x80) != 0 &&
             (data[3].toInt() and 0x0f) == 0 &&
             (((data[6].toInt() and 0xff) shl 8) or (data[7].toInt() and 0xff)) > 0
 

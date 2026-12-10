@@ -7,6 +7,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.SecureRandom
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
@@ -15,6 +16,8 @@ import ltechnologies.onionphone.onionvpn.core.model.ValidationStatus
 import timber.log.Timber
 
 object DnsCryptPathValidator {
+    private val txidRandom = SecureRandom()
+
     suspend fun validate(
         listenPort: Int = TunnelEndpoints.DNSCRYPT_LISTEN_PORT,
     ): List<ValidationCheck> = withContext(Dispatchers.IO) {
@@ -94,15 +97,10 @@ object DnsCryptPathValidator {
         return try {
             DatagramSocket(0, InetAddress.getByName(TunnelEndpoints.LOOPBACK)).use { socket ->
                 socket.soTimeout = 10_000
+                val target = InetAddress.getByName(TunnelEndpoints.LOOPBACK)
+                socket.connect(target, port)
                 val query = dnsQueryExampleA()
-                socket.send(
-                    DatagramPacket(
-                        query,
-                        query.size,
-                        InetAddress.getByName(TunnelEndpoints.LOOPBACK),
-                        port,
-                    ),
-                )
+                socket.send(DatagramPacket(query, query.size, target, port))
                 val response = DatagramPacket(ByteArray(512), 512)
                 socket.receive(response)
                 if (!dnsIdMatches(response.data, response.length, query)) {
@@ -153,8 +151,10 @@ object DnsCryptPathValidator {
         }
     }
 
-    private fun dnsQueryExampleA(): ByteArray = byteArrayOf(
-        0x12, 0x34,
+    private fun dnsQueryExampleA(): ByteArray {
+        val id = txidRandom.nextInt(0x10000)
+        return byteArrayOf(
+        (id shr 8).toByte(), id.toByte(),
         0x01, 0x00,
         0x00, 0x01,
         0x00, 0x00,
@@ -163,13 +163,14 @@ object DnsCryptPathValidator {
         0x07, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(),
         'm'.code.toByte(), 'p'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
         0x03, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
-        0x00,
         0x00, 0x01,
         0x00, 0x01,
-    )
+        )
+    }
 
     private fun dnsIdMatches(response: ByteArray, length: Int, query: ByteArray): Boolean {
-        if (length < 2 || query.size < 2) return false
-        return response[0] == query[0] && response[1] == query[1]
+        if (length < 12 || query.size < 2) return false
+        return response[0] == query[0] && response[1] == query[1] &&
+            (response[2].toInt() and 0x80) != 0
     }
 }

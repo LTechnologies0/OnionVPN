@@ -5,6 +5,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.security.SecureRandom
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
@@ -14,6 +15,8 @@ import ltechnologies.onionphone.onionvpn.core.vpn.forwarder.Socks5Client
 import timber.log.Timber
 
 object TorPathValidator {
+    private val txidRandom = SecureRandom()
+
     suspend fun validate(
         socksHost: String = TunnelEndpoints.LOOPBACK,
         socksPort: Int = TunnelEndpoints.TOR_SOCKS_PORT,
@@ -178,10 +181,19 @@ object TorPathValidator {
             DatagramSocket(0, InetAddress.getByName(TunnelEndpoints.LOOPBACK)).use { socket ->
                 // Exit resolve via DNSPort can exceed 5s on cold circuits ("Poll timed out").
                 socket.soTimeout = DNS_PORT_TIMEOUT_MS
+                val target = InetAddress.getByName(host)
+                socket.connect(target, port)
                 val query = minimalDnsQuery()
-                socket.send(DatagramPacket(query, query.size, InetAddress.getByName(host), port))
+                socket.send(DatagramPacket(query, query.size, target, port))
                 val response = DatagramPacket(ByteArray(512), 512)
                 socket.receive(response)
+                val data = response.data
+                if (response.length < 12 ||
+                    data[0] != query[0] || data[1] != query[1] ||
+                    (data[2].toInt() and 0x80) == 0
+                ) {
+                    error("DNSPort UDP TXID/QR mismatch")
+                }
             }
             ValidationCheck(id, label, ValidationStatus.Pass, "$host:$port (UDP)")
         } catch (error: Exception) {
@@ -214,7 +226,11 @@ object TorPathValidator {
                 if (len < 12 || len > 4_096) error("bad TCP DNS len=$len")
                 val resp = ByteArray(len)
                 inp.readFully(resp)
-                if (resp[0] != query[0] || resp[1] != query[1]) error("TXID mismatch")
+                if (resp[0] != query[0] || resp[1] != query[1] ||
+                    (resp[2].toInt() and 0x80) == 0
+                ) {
+                    error("TXID/QR mismatch")
+                }
             }
             ValidationCheck(
                 id = "tor.dns.bootstrap_relay",
@@ -323,8 +339,10 @@ object TorPathValidator {
         }
     }
 
-    private fun minimalDnsQuery(): ByteArray = byteArrayOf(
-        0x00, 0x01,
+    private fun minimalDnsQuery(): ByteArray {
+        val id = txidRandom.nextInt(0x10000)
+        return byteArrayOf(
+        (id shr 8).toByte(), id.toByte(),
         0x01, 0x00,
         0x00, 0x01,
         0x00, 0x00,
@@ -333,10 +351,10 @@ object TorPathValidator {
         0x07, 'e'.code.toByte(), 'x'.code.toByte(), 'a'.code.toByte(),
         'm'.code.toByte(), 'p'.code.toByte(), 'l'.code.toByte(), 'e'.code.toByte(),
         0x03, 'c'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte(),
-        0x00,
         0x00, 0x01,
         0x00, 0x01,
-    )
+        )
+    }
 
     /** Exact `Directive 127.0.0.1:port` — avoids `:1` matching `:19050`. */
     private fun hasTorPortLine(config: String, directive: String, host: String, port: Int): Boolean {

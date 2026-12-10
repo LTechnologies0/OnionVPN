@@ -11,6 +11,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.SecureRandom
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
@@ -207,20 +208,18 @@ class SocksDnsBootstrapRelay(
     fun probeOnceUdp(timeoutMs: Int = 3_000): Boolean {
         if (!running.get() || udpSocket == null) return false
         return try {
-            DatagramSocket().use { probe ->
+            DatagramSocket(0, InetAddress.getByName(TunnelEndpoints.LOOPBACK)).use { probe ->
                 probe.soTimeout = timeoutMs
-                val query = MINIMAL_DNS_QUERY
-                probe.send(
-                    DatagramPacket(
-                        query,
-                        query.size,
-                        InetAddress.getByName(TunnelEndpoints.LOOPBACK),
-                        listenPort,
-                    ),
-                )
+                val target = InetAddress.getByName(TunnelEndpoints.LOOPBACK)
+                probe.connect(target, listenPort)
+                val query = minimalQueryWithRandomId()
+                probe.send(DatagramPacket(query, query.size, target, listenPort))
                 val response = DatagramPacket(ByteArray(512), 512)
                 probe.receive(response)
-                response.length >= 12
+                val data = response.data
+                response.length >= 12 &&
+                    data[0] == query[0] && data[1] == query[1] &&
+                    (data[2].toInt() and 0x80) != 0
             }
         } catch (_: Exception) {
             false
@@ -673,6 +672,16 @@ class SocksDnsBootstrapRelay(
             override fun lookup(hostname: String): List<InetAddress> {
                 val placeholder = InetAddress.getByAddress(hostname, byteArrayOf(0, 0, 0, 0))
                 return listOf(placeholder)
+            }
+        }
+
+        private val txidRandom = SecureRandom()
+
+        private fun minimalQueryWithRandomId(): ByteArray {
+            val id = txidRandom.nextInt(0x10000)
+            return MINIMAL_DNS_QUERY.copyOf().also {
+                it[0] = (id shr 8).toByte()
+                it[1] = id.toByte()
             }
         }
 
