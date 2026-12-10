@@ -1502,7 +1502,7 @@ class TorProcessManager(
     ): Boolean {
         // Never clearnet DNS — VPN-excluded UID + Java SOCKS would resolve locally.
         // OkHttp + SOCKS5h + Authenticator (onionmasq/Arti reject empty SOCKS tokens).
-        val port = socksPort ?: run {
+        val port = socksPort?.takeIf { it > 0 } ?: run {
             Timber.d("GeoIP download refused without Tor SOCKS")
             return false
         }

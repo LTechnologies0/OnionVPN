@@ -51,7 +51,14 @@ object ExitIpValidator {
         socksPass: String = TunnelEndpoints.socksProbePass(),
     ): List<ValidationCheck> = withContext(Dispatchers.IO) {
         val underlying = collectUnderlyingAddresses(context)
-        val egress = fetchTorCheck(socksHost, socksPort, socksUser, socksPass)
+        // Soft-fail on unconfigured port: fetchTorCheck's credential
+        // dispatch requires port > 0 and would throw out of validate(),
+        // failing the whole TunnelValidator await instead of one check.
+        val egress = if (socksPort > 0) {
+            fetchTorCheck(socksHost, socksPort, socksUser, socksPass)
+        } else {
+            TorCheckResult(null, null, "Tor probe SOCKS not configured")
+        }
         buildList {
             add(checkEgressNotLocal(egress, underlying))
             add(checkReportedAsTor(egress))
