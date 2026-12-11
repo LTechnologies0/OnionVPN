@@ -208,8 +208,11 @@ class TorControlClient {
 
     // --- ops passthrough (single surface for ProcessManager / future callers) ---
 
-    fun signal(name: String): Result<Unit> = ops.signal(name)
-    fun signal(signal: TorControlCatalog.Signal): Result<Unit> = ops.signal(signal)
+    // Audit circuit L6: client signal() passthroughs deleted — zero
+    // callers in app/core/tests, and signal("NEWNYM")/signal(Signal.NEWNYM)
+    // bypassed the ops rate limiter entirely. NEWNYM goes through
+    // newNym() below; the ops layer keeps its internal signal() for
+    // ACTIVE/DORMANT/CLEARDNSCACHE etc.
     fun newNym(): Result<Unit> = ops.newNymRateLimited()
 
     /** Audit circuit M6: ops-limiter stamp exposed for service cooldown/gate. */

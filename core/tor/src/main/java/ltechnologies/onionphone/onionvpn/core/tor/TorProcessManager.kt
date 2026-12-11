@@ -660,10 +660,10 @@ class TorProcessManager(
         }
     }
 
-    fun closeCircuit(id: String, ifUnused: Boolean = true): Result<Unit> {
-        requireClassic("CLOSECIRCUIT")?.let { return it }
-        return control.closeCircuit(id, ifUnused)
-    }
+    // Audit circuit L6: TPM closeCircuit/extendNewCircuit/closeBuiltCircuits
+    // wrappers deleted — verified zero callers in app/core/tests (the
+    // lifecycle manager and UI go through TorControlClient / async
+    // lifecycle APIs). The ops/client layer below remains the surface.
 
     fun closeStream(id: String, reason: String = TorControlCatalog.StreamEndReason.DONE): Result<Unit> {
         requireClassic("CLOSESTREAM")?.let { return it }
@@ -675,28 +675,6 @@ class TorProcessManager(
 
     fun listStreams(): List<ltechnologies.onionphone.onionvpn.core.tor.control.model.TorStreamInfo> =
         if (isClassicControlConnected()) control.listStreams() else emptyList()
-
-    fun extendNewCircuit(): Result<String> {
-        requireClassic("EXTENDCIRCUIT")?.let { return Result.failure(it.exceptionOrNull()!!) }
-        return control.extendNewCircuit()
-    }
-
-    /**
-     * Close all built circuits. Arti: NEWNYM-equivalent restart (semantic 1:1).
-     */
-    suspend fun closeBuiltCircuits(): Result<Int> = withContext(Dispatchers.IO) {
-        when (activeEngine) {
-            TorEngine.ARTI -> {
-                newNym().map { 0 }
-            }
-            TorEngine.LITTLE_T -> {
-                if (!control.isConnected) {
-                    return@withContext Result.failure(IOException("control not connected"))
-                }
-                control.closeBuiltCircuits()
-            }
-        }
-    }
 
     /**
      * Underlying Android network changed (Wi‑Fi ↔ cell, loss, validated flip).
