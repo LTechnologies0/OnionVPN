@@ -2582,8 +2582,14 @@ class TunnelForegroundService : Service() {
     companion object {
         /** Match C Tor MAX_SIGNEWNYM_RATE (~10s) / Arti restart gate. */
         private const val ONIONMASQ_NEWNYM_MIN_INTERVAL_MS = 10_500L
-        /** Soft debounce for little-t — Tor accepts NEWNYM with 250 OK and defers. */
-        private const val LITTLE_T_NEWNYM_SOFT_DEBOUNCE_MS = 10_000L
+        /**
+         * Soft debounce for little-t — Tor accepts NEWNYM with 250 OK and defers.
+         * Audit circuit L1: aligned with the ops limiter (10_500) and the
+         * onionmasq/Arti windows. The service stamp is taken AFTER
+         * tor.newNym() returns (which includes TorProcessManager's settle
+         * delay), so the effective gate is ~12.5s end-to-end — intentional.
+         */
+        private const val LITTLE_T_NEWNYM_SOFT_DEBOUNCE_MS = 10_500L
 
         const val ACTION_START = "ltechnologies.onionphone.onionvpn.tunnel.START"
         const val ACTION_STOP = "ltechnologies.onionphone.onionvpn.tunnel.STOP"
