@@ -60,6 +60,32 @@ class TorNetPolicyTest {
         assertTrue(TorNetPolicy.isValidPort(443))
     }
 
+    /** Audit ADR-3: inet_aton short/hex forms are not hostnames downstream. */
+    @Test
+    fun inetAtonFormsRejectedAsHostnames() {
+        // All-numeric dotted short forms (libc inet_aton == 127.0.0.1 etc.)
+        assertFalse(TorNetPolicy.isValidSocksDestination("127.1"))
+        assertFalse(TorNetPolicy.isValidSocksDestination("127.0.1"))
+        assertFalse(TorNetPolicy.isValidSocksDestination("0177.0.0.1")) // leading-zero octal
+        assertFalse(TorNetPolicy.isValidSocksDestination("1.2.3.4.5"))
+        assertFalse(TorNetPolicy.isValidSocksDestination("999.1.1.1"))
+        assertFalse(TorNetPolicy.isValidSocksDestination("2130706433")) // single-label decimal
+        // Hex-label forms
+        assertFalse(TorNetPolicy.isValidSocksDestination("0x7f.1"))
+        assertFalse(TorNetPolicy.isValidSocksDestination("0x7f000001"))
+        assertFalse(TorNetPolicy.isValidSocksDestination("0177.1"))
+        // DNS classification agrees: numeric/hex QNAMEs drop, not DNSCrypt.
+        assertEquals(TorNetPolicy.DnsRoute.Drop, TorNetPolicy.classifyDnsQuery("127.1"))
+        assertEquals(TorNetPolicy.DnsRoute.Drop, TorNetPolicy.classifyDnsQuery("0x7f.1"))
+        assertEquals(TorNetPolicy.DnsRoute.Drop, TorNetPolicy.classifyDnsQuery("2130706433"))
+        // Legitimate forms still accepted.
+        assertTrue(TorNetPolicy.isValidSocksDestination("192.0.2.1")) // strict IPv4
+        assertTrue(TorNetPolicy.isValidDnsHostname("1.2.3.4")) // strict IPv4 literal
+        assertTrue(TorNetPolicy.isValidDnsHostname("example.com"))
+        assertTrue(TorNetPolicy.isValidClearnetHostname("sub.example.co.uk"))
+        assertTrue(TorNetPolicy.isValidSocksDestination("2001:db8::1"))
+    }
+
     @Test
     fun ipv4Classification_documentationAndAutomap() {
         assertEquals(TorNetPolicy.IpClass.Documentation, TorNetPolicy.classifyIpv4Literal("192.0.2.1"))

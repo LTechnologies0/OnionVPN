@@ -164,8 +164,29 @@ object TorNetPolicy {
         // Require at least one dot for FQDN-style clearnet (e.g. example.com), except single-label
         // localhost-style which we reject for DNSCrypt (no ISP search domains).
         if (labels.size < 2) return false
+        if (looksLikeInetAtonForm(hostname)) return false
         return labels.all { isDnsLabel(it) }
     }
+
+    /**
+     * Audit ADR-3: inet_aton-susceptible address spellings must not pass as
+     * DNS hostnames — downstream parsers (libc getaddrinfo, Tor) read
+     * `127.1` / `127.0.1` / `0177.0.0.1` / `0x7f.1` as 127.0.0.1 while DNS
+     * treats them as names, so the same string is a loopback alias in one
+     * layer and a clearnet name in another. TorBridgeConfig already rejects
+     * all-numeric dotted non-addresses; this is the same parity rule (plus
+     * hex labels) for host acceptance here. No clearnet leaf demonstrated —
+     * downstream is Tor SOCKS5h/DNSCrypt and loopback answers are filtered —
+     * defense-in-depth. Strict dotted-quads remain accepted (real IPv4).
+     */
+    private fun looksLikeInetAtonForm(host: String): Boolean {
+        if (host.indexOf('.') >= 0 && host.all { it in '0'..'9' || it == '.' }) {
+            return TunnelEndpoints.parseIpv4Literal(host) == null
+        }
+        return host.split('.').any { HEX_LABEL_RE.matches(it) }
+    }
+
+    private val HEX_LABEL_RE = Regex("""^0[xX][0-9a-fA-F]+$""")
 
     fun isDnsLabel(label: String): Boolean {
         if (label.isEmpty() || label.length > MAX_LABEL_LEN) return false
