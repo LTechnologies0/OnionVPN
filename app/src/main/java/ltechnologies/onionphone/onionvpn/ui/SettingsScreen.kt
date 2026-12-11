@@ -1616,7 +1616,8 @@ fun SettingsScreen(
         )
         Text(
             text = "Adds a relay hop when the pinned dnscrypt-proxy supports [anonymized_dns]. " +
-                "Filters out resolvers marked incompatible with anonymization.",
+                "Requires a relay-compatible selection (e.g. dnscry.pt-* or Auto); " +
+                "DNSCrypt refuses to start otherwise.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )

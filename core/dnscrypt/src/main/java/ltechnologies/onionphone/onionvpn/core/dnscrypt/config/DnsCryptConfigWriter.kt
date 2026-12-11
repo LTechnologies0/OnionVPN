@@ -120,7 +120,19 @@ object DnsCryptConfigWriter {
                                 name.startsWith("dnscry.pt-")
                             )
                 }
-                filtered.ifEmpty { torFriendly }
+                // Audit DNSCrypt #11: fail fast instead of falling back to
+                // relay-incompatible servers. The old ifEmpty fallback
+                // silently ran "anonymized" mode over servers documented
+                // incompatible with anonymization (upstream
+                // skip_incompatible would then strand them, surfacing only
+                // as a 120s upstream timeout). AUTO passes through above
+                // (upstream filters by compatibility itself).
+                filtered.ifEmpty {
+                    throw IllegalArgumentException(
+                        "Anonymized DNSCrypt: no selected resolvers are relay-compatible " +
+                            "[${torFriendly.joinToString(",")}] — refusing to start",
+                    )
+                }
             }
         }
         val isAuto = resolvedList.size == 1 && resolvedList[0] == DnsCryptPublicResolvers.AUTO
@@ -339,6 +351,11 @@ ${if (preferences.dnsCryptAnonymized) {
 
             [anonymized_dns]
               skip_incompatible = true
+              # Audit DNSCrypt #11: pinned default is true — on relay cert
+              # failure it retries the cert fetch over a DIRECT connection
+              # (relay=nil), defeating the relay unlinkability for that
+              # step. Fail closed instead; Tor SOCKS still carries queries.
+              direct_cert_fallback = false
               # Prefer any compatible relay; catalog filter prefers Anonymized-capable servers.
               routes = [
                 { server_name='*', via=['*'] }

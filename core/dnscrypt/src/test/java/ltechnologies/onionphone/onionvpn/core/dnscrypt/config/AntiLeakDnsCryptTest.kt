@@ -123,15 +123,50 @@ class AntiLeakDnsCryptAnonymizedTest {
 
     @Test
     fun anonymizedOnEmitsRelaysSourceAndAnonymizedDnsRoutes() {
+        // Audit DNSCrypt #11: anonymized mode requires relay-compatible
+        // selections (dnscry.pt-* here); the default cloudflare selection
+        // now fails fast (see below) instead of falling back silently.
         val config = DnsCryptConfigWriter.write(
             configDirectory = "/tmp",
+            serverName = "dnscry.pt-adelaide-ipv4",
             preferences = TunnelPreferences(dnsCryptAnonymized = true),
         )
         assertTrue(config.contains("[anonymized_dns]"))
         assertTrue(config.contains("skip_incompatible = true"))
+        assertTrue(config.contains("direct_cert_fallback = false"))
         assertTrue(config.contains("[sources.'relays']"))
         assertTrue(config.contains("server_name='*'"))
         assertTrue(config.contains("via=['*']"))
+    }
+
+    @Test
+    fun anonymizedOnIncompatibleSelection_failsFast() {
+        // adguard-dns documents "incompatible with anonymization"; the
+        // default cloudflare+cs-* selection has no relay-compatible server
+        // either. Both must refuse at write time, not fall back silently.
+        for (selection in listOf("adguard-dns", "cloudflare")) {
+            try {
+                DnsCryptConfigWriter.write(
+                    configDirectory = "/tmp",
+                    serverName = selection,
+                    preferences = TunnelPreferences(dnsCryptAnonymized = true),
+                )
+                org.junit.Assert.fail("expected anonymized fail-fast for $selection")
+            } catch (error: IllegalArgumentException) {
+                assertTrue(error.message.orEmpty().contains("relay-compatible"))
+            }
+        }
+    }
+
+    @Test
+    fun anonymizedAuto_passesFilter() {
+        val config = DnsCryptConfigWriter.write(
+            configDirectory = "/tmp",
+            serverName = DnsCryptPublicResolvers.AUTO,
+            preferences = TunnelPreferences(dnsCryptAnonymized = true),
+        )
+        assertTrue(config.contains("[anonymized_dns]"))
+        assertTrue(config.contains("direct_cert_fallback = false"))
     }
 
     @Test
