@@ -1156,6 +1156,18 @@ class TunnelForegroundService : Service() {
                 // onDestroy runs on the main thread: bound the teardown wait so
                 // a wedged module (e.g. stuck Tor control socket) cannot block
                 // it indefinitely and ANR mid-teardown, orphaning child processes.
+                //
+                // Audit COR-9: withTimeoutOrNull cannot interrupt non-cooperative
+                // segments (relay thread joins, dnsCrypt.stop, waitUntilDown), so
+                // the actual main-thread block can exceed the cap when a segment
+                // ignores cancellation — the duration log below is the device
+                // signal for that. The cap stays 8s: teardown completeness was
+                // traced segment-by-segment (relay stop joins alone can take
+                // ~4s; waitUntilDown and tor.stop legitimately take seconds) —
+                // cutting to 4s would risk orphaning TUN/Tor/DNSCrypt for a
+                // budget that is ANR-adjacent but not ANR-proven (threshold
+                // unverified on device). Revisit with device duration data.
+                val teardownStartMs = System.currentTimeMillis()
                 val completed = runBlocking(Dispatchers.IO) {
                     withTimeoutOrNull(ON_DESTROY_TEARDOWN_TIMEOUT_MS) {
                         val phase = _snapshot.value.phase
@@ -1170,9 +1182,17 @@ class TunnelForegroundService : Service() {
                         true
                     }
                 }
+                val teardownMs = System.currentTimeMillis() - teardownStartMs
                 if (completed != true) {
                     Timber.w(
-                        "onDestroy teardown timed out after %d ms — continuing shutdown",
+                        "onDestroy teardown timed out after %d ms (cap %d) — continuing shutdown",
+                        teardownMs,
+                        ON_DESTROY_TEARDOWN_TIMEOUT_MS,
+                    )
+                } else {
+                    Timber.i(
+                        "onDestroy teardown completed in %d ms (cap %d)",
+                        teardownMs,
                         ON_DESTROY_TEARDOWN_TIMEOUT_MS,
                     )
                 }
