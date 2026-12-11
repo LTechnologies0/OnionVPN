@@ -26,8 +26,12 @@ internal class TunnelStabilityRecovery(
      * cleared by ORCONN CONNECTED before the 2s poll tick was lost.
      * -1 = nothing handled yet in this status session.
      */
-    private var lastHandledStabilitySeq: Long = -1L
-    private var lastStabilityRecoverMs: Long = 0L
+    // Audit circuit L5: @Volatile — maybeApply runs on the throughput-tick
+    // thread while recovery launches write these from IO/Default threads
+    // and reset() may land from lifecycle paths; plain vars could stay
+    // stale/cached across threads. (Seq logic itself unchanged.)
+    @Volatile private var lastHandledStabilitySeq: Long = -1L
+    @Volatile private var lastStabilityRecoverMs: Long = 0L
 
     fun maybeApply(st: TorControlStatus) {
         // Classic control-plane events only exist on C Tor.
