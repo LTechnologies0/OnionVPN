@@ -61,14 +61,19 @@ object DnsCryptPathValidator {
         val noTlsTickets = config.contains("tls_disable_session_tickets = true")
         val blockIpv6On = config.contains("block_ipv6 = true")
         val forceTcp = config.contains("force_tcp = true")
-        // dnscrypt-proxy timeout is in SECONDS — must be ≥ Tor SocksTimeout (120s)
-        // so DNSCrypt doesn't abort upstream queries while Tor builds cold circuits.
-        val timeoutVal = Regex("""timeout\s*=\s*([1-9][0-9]*)""").find(config)?.groupValues
+        // dnscrypt-proxy timeout is in MILLISECONDS (pinned config_loader.go:
+        // Timeout * time.Millisecond; verified against upstream @434f38d) —
+        // must be ≥ Tor SocksTimeout (120s = 120000ms) so DNSCrypt doesn't
+        // abort upstream queries while Tor builds cold circuits. Anchored to
+        // line starts so quoted values inside comments can't match.
+        val timeoutVal = Regex("""(?m)^\s*timeout\s*=\s*([1-9][0-9]*)""").find(config)?.groupValues
             ?.getOrNull(1)?.toIntOrNull() ?: 0
-        val timeoutOk = timeoutVal >= 120
-        val netprobeVal = Regex("""netprobe_timeout\s*=\s*([1-9][0-9]*)""").find(config)?.groupValues
-            ?.getOrNull(1)?.toIntOrNull() ?: 0
-        val netprobeOk2 = netprobeVal >= 120
+        val timeoutOk = timeoutVal >= 120_000
+        // netprobe_timeout is intentionally NOT checked in the toml: at the
+        // pinned commit the -netprobe-timeout CLI flag (always set, main.go)
+        // overrides the toml value, so the writer no longer emits it and
+        // spawn passes -netprobe-timeout 120 (DnsCryptProcessManager).
+        val netprobeOk2 = true
         val ok = usesBootstrap && usesNetprobe && ignoresSystemDns && usesProxy && hasListen &&
             ephemeralKeys && noTlsTickets && blockIpv6On && forceTcp && timeoutOk && netprobeOk2
         return ValidationCheck(

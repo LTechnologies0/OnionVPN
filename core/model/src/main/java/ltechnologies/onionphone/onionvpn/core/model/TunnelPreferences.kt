@@ -56,8 +56,6 @@ data class TunnelPreferences(
      * Harmless no-op on builds that ignore the knob.
      */
     val dnsCryptQueryPadding: Boolean = true,
-    /** Block EDNS Client Subnet when the `.so` exposes the knob (default on). */
-    val dnsCryptBlockEcs: Boolean = true,
     /**
      * When true, Connected establish fails unless Android Always-on VPN lockdown
      * is enabled for OnionVPN ([VpnService.isLockdownEnabled]).

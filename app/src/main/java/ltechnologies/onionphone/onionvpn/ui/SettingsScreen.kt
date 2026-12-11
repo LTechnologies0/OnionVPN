@@ -1605,11 +1605,6 @@ fun SettingsScreen(
             checked = local.dnsCryptQueryPadding,
             onChecked = { commit(local.copy(dnsCryptQueryPadding = it), restart = true) },
         )
-        PrefSwitch(
-            label = "Block EDNS Client Subnet",
-            checked = local.dnsCryptBlockEcs,
-            onChecked = { commit(local.copy(dnsCryptBlockEcs = it), restart = true) },
-        )
         OutlinedButton(
             onClick = {
                 scope.launch {

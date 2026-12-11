@@ -186,6 +186,12 @@ class DnsCryptProcessManager(
             binaryFile.absolutePath,
             "-config",
             configFile.absolutePath,
+            // Pinned dnscrypt-proxy: the -netprobe-timeout flag (main.go,
+            // flag.Int default 60, always non-nil) unconditionally overrides
+            // toml netprobe_timeout — so the 120-try budget must be passed
+            // here, not in the toml. Value is a retry count (1s apart).
+            "-netprobe-timeout",
+            "120",
         )
         process = ProcessBuilder(command)
             .directory(configDirectory)

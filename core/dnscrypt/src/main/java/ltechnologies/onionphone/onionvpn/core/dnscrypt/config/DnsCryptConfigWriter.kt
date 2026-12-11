@@ -170,13 +170,15 @@ object DnsCryptConfigWriter {
             # HTTP/3 = QUIC/UDP — impossible / leaky on Tor SOCKS; keep off explicitly.
             http3 = false
             http3_probe = false
-            # Query wait (seconds, dnscrypt-proxy unit). Must stay ≥ Tor SocksTimeout
-            # (120s) so DNSCrypt does not abort upstream queries while Tor is still
-            # building cold circuits, and ≤ TunDnsMux DNS_TIMEOUT so the mux times out
-            # first and can retry. 120s matches Tor's SocksTimeout — aborting earlier
-            # causes false failures during cold bootstrap when circuit building exceeds
-            # 20s.
-            timeout = 120
+            # Query wait. PINNED UNIT IS MILLISECONDS (verified dnscrypt-proxy
+            # config_loader.go @434f38d: proxy.timeout = Timeout * time.Millisecond,
+            # default 5000; example toml "timeout below 5000 not recommended").
+            # 120000ms = 120s: must stay ≥ Tor SocksTimeout (120s) so DNSCrypt
+            # does not abort upstream queries while Tor is still building cold
+            # circuits, and ≤ TunDnsMux DNS_TIMEOUT so the mux times out first
+            # and can retry. (The previous "timeout = 120" was 120ms — a 1000x
+            # unit error that aborted nearly every upstream query.)
+            timeout = 120000
             # Do not shrink timeout under load — Tor latency already dominates.
             timeout_load_reduction = 0.0
             # Reuse DoH TCP on the KeepAliveIsolateSOCKSAuth circuit (path-spec / prop 368).
@@ -191,9 +193,13 @@ object DnsCryptConfigWriter {
             } else {
                 "# query_padding disabled by preference (protocol may still pad)"
             }}
-            # block_ecs: never send EDNS Client Subnet (would deanonymize over Tor exits).
-            # Honored by dnscrypt-proxy as a real directive.
-            block_ecs = ${preferences.dnsCryptBlockEcs}
+            # NOTE: there is deliberately NO block_ecs directive. Pinned
+            # dnscrypt-proxy (@434f38d) has no such option (Config struct has
+            # no ECS field; the shipped .so contains no "block_ecs" string)
+            # and ConfigLoad fatally rejects ANY unsupported key
+            # ("Unsupported key in configuration file"). Emitting it made
+            # dnscrypt-proxy exit at startup. ECS is not a concern here:
+            # dnscrypt-proxy never adds ECS itself and our stubs never do.
 
             # Upstream DNSCrypt server connections go through Tor SOCKS (isolated port).
             # Username/password → IsolateSOCKSAuth token (socks-extensions stream isolation).
@@ -207,11 +213,12 @@ object DnsCryptConfigWriter {
             bootstrap_resolvers = ['$bootstrap']
             ignore_system_dns = true
             netprobe_address = '$bootstrap'
-            # dnscrypt-proxy units: seconds. Must be ≥ timeout (120s) so netprobe
-            # can complete at least one upstream query through cold Tor circuits.
-            # Matches Tor SocksTimeout (120s) — netprobe gives up at the same point
-            # DNSCrypt stops waiting for individual queries.
-            netprobe_timeout = 120
+            # netprobe_timeout is NOT emitted: at the pinned commit the
+            # -netprobe-timeout CLI flag is always set (main.go flag.Int
+            # default 60, pointer never nil) and unconditionally overrides
+            # the toml value in determineNetprobeAddress. The value is a
+            # retry COUNT (1s apart, clamped ≤3600), not seconds. Spawn
+            # passes -netprobe-timeout 120 instead (DnsCryptProcessManager).
 
             # Local cache cuts repeat lookups over Tor (double-hop DNSCrypt path).
             # Flushed on Tor CLEARDNSCACHE/NEWNYM via DnsCryptProcessManager.clearQueryCache()
