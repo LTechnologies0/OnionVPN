@@ -413,7 +413,16 @@ object TorConfigWriter {
                 // IPv4 range a.b.c.d-e.f.g.h (nicknames/countries/fingerprints
                 // contain no '-' per the node-spec grammar).
                 val parts = token.split('-')
-                if (parts.size != 2 || parts.any { TunnelEndpoints.parseIpv4Literal(it) == null }) {
+                val start = parts.getOrNull(0)?.let { TunnelEndpoints.parseIpv4Literal(it) }
+                val end = parts.getOrNull(1)?.let { TunnelEndpoints.parseIpv4Literal(it) }
+                if (parts.size != 2 || start == null || end == null) {
+                    invalidNode(token0, label)
+                }
+                // Audit ADR-4: reversed ranges are invalid node specs (Tor's
+                // behaviour on them is unverified — fail closed at write time,
+                // consistent with torrc #1). Unsigned compare: >=128.0.0.0 is
+                // negative as a signed Int.
+                if (Integer.compareUnsigned(start, end) > 0) {
                     invalidNode(token0, label)
                 }
             }
@@ -439,9 +448,9 @@ object TorConfigWriter {
         val prefixPart = token.substringAfter('/', "").takeIf { token.contains('/') }
         val rangeParts = addrPart.split('-')
         if (rangeParts.size > 2) invalidNode(token, label)
-        rangeParts.forEach { part ->
+        val parsed = rangeParts.map { part ->
             val bare = part.removeSurrounding("[", "]")
-            if (TunnelEndpoints.parseIpv6LiteralBytes(bare) == null) invalidNode(token, label)
+            TunnelEndpoints.parseIpv6LiteralBytes(bare) ?: invalidNode(token, label)
         }
         if (prefixPart != null) {
             val prefix = prefixPart.toIntOrNull()
@@ -449,6 +458,19 @@ object TorConfigWriter {
                 invalidNode(token, label)
             }
         }
+        // Audit ADR-4: IPv6 range endpoints compare lexicographically as
+        // unsigned byte strings; reversed ranges fail closed (see IPv4).
+        if (parsed.size == 2 && compareIpv6Bytes(parsed[0], parsed[1]) > 0) {
+            invalidNode(token, label)
+        }
+    }
+
+    private fun compareIpv6Bytes(a: ByteArray, b: ByteArray): Int {
+        for (i in 0 until 16) {
+            val diff = (a[i].toInt() and 0xff) - (b[i].toInt() and 0xff)
+            if (diff != 0) return diff
+        }
+        return 0
     }
 
     private fun invalidNode(token: String, label: String): Nothing {

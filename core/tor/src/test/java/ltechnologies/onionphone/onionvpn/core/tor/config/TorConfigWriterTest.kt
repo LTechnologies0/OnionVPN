@@ -144,6 +144,27 @@ class TorConfigWriterTest {
         assertEquals("$fp~Guard1", TorConfigWriter.validateNodeList("$fp~Guard1", "EntryNodes"))
         assertEquals("SomeGuard", TorConfigWriter.validateNodeList("SomeGuard", "EntryNodes"))
         assertEquals("1.2.3.4", TorConfigWriter.validateNodeList("1.2.3.4", "ExcludeNodes"))
+        // Audit ADR-4: ordered ranges (incl. equal endpoints, high-bit IPv4) pass.
+        assertEquals(
+            "10.0.0.1-10.0.0.9",
+            TorConfigWriter.validateNodeList("10.0.0.1-10.0.0.9", "ExcludeNodes"),
+        )
+        assertEquals(
+            "1.2.3.4-1.2.3.4",
+            TorConfigWriter.validateNodeList("1.2.3.4-1.2.3.4", "ExcludeNodes"),
+        )
+        assertEquals(
+            "200.0.0.1-220.0.0.9",
+            TorConfigWriter.validateNodeList("200.0.0.1-220.0.0.9", "ExcludeNodes"),
+        )
+        assertEquals(
+            "2001:db8::1-2001:db8::ffff",
+            TorConfigWriter.validateNodeList("2001:db8::1-2001:db8::ffff", "ExcludeNodes"),
+        )
+        assertEquals(
+            "2001:db8::/32",
+            TorConfigWriter.validateNodeList("2001:db8::/32", "ExcludeNodes"),
+        )
         assertEquals("10.0.0.0/8", TorConfigWriter.validateNodeList("10.0.0.0/8", "ExcludeNodes"))
         assertEquals(
             "1.2.3.4-1.2.3.9",
@@ -167,6 +188,32 @@ class TorConfigWriterTest {
         )
         assertTrue(torrc.contains("EntryNodes {us},{de}"))
         assertTrue(torrc.contains("ExcludeNodes !{ru}"))
+    }
+
+    /** Audit ADR-4: reversed IP ranges (start > end) fail closed. */
+    @Test
+    fun nodeList_reversedRangesRejected() {
+        val reversed = listOf(
+            "10.0.0.9-10.0.0.1",
+            "!10.0.0.9-10.0.0.1",
+            "220.0.0.9-200.0.0.1", // high-bit first octet: unsigned compare
+            "2001:db8::ffff-2001:db8::1",
+            "[2001:db8::ffff]-[2001:db8::1]",
+        )
+        for (token in reversed) {
+            assertThrows("should reject reversed range: $token", Exception::class.java) {
+                TorConfigWriter.validateNodeList(token, "ExcludeNodes")
+            }
+        }
+        // CIDR forms are not ranges — unchanged acceptance.
+        assertEquals(
+            "10.0.0.0/8",
+            TorConfigWriter.validateNodeList("10.0.0.0/8", "ExcludeNodes"),
+        )
+        assertEquals(
+            "2001:db8::/32",
+            TorConfigWriter.validateNodeList("2001:db8::/32", "ExcludeNodes"),
+        )
     }
 
     /** Torrc audit #1: hazard characters in interpolated paths fail closed. */
