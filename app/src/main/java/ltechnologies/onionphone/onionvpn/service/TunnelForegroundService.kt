@@ -2463,8 +2463,8 @@ class TunnelForegroundService : Service() {
         clearError: Boolean = false,
     ) {
         val caps = preferences.torEngine.capabilities
-        val liveCircs = circuitLifecycle.liveCircuits.value
-        val liveStreams = circuitLifecycle.liveStreams.value
+        // Audit circuit L4: read the pair atomically (same publish generation).
+        val (liveCircs, liveStreams) = circuitLifecycle.liveSnapshot()
         val controlUp = caps.classicControlPlane && tor.control.isConnected
         val builtLive = liveCircs.count { it.info.status.equals("BUILT", ignoreCase = true) }
         _snapshot.update { prev ->

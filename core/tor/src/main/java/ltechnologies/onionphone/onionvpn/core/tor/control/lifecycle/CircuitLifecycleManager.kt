@@ -821,12 +821,35 @@ class CircuitLifecycleManager(
         packageReceiver = null
     }
 
+    // Audit circuit L4: the two StateFlows are published as a pair; the
+    // lock makes the assignment atomic w.r.t. pair readers
+    // (liveSnapshot). Full mutation+publish locking was assessed and
+    // rejected: mutations happen at many sites (collector, poll, hops,
+    // close callbacks) already under hopsLock/closeLock in places —
+    // nesting a global lock across all of them risks lock-order
+    // deadlock for a cosmetic-grade consistency gain. The remaining
+    // readers are Compose collectors of the individual flows, where a
+    // one-event skew between the two lists is invisible.
+    private val publishLock = Any()
+
     private fun publish() {
         // Audit circuit M4: never republish after stop() cleared state.
         if (!running) return
-        _circuits.value = circuits.values.sortedBy { it.info.id }
-        _streams.value = streams.values.sortedBy { it.info.id }
+        val circs = circuits.values.sortedBy { it.info.id }
+        val strs = streams.values.sortedBy { it.info.id }
+        synchronized(publishLock) {
+            _circuits.value = circs
+            _streams.value = strs
+        }
     }
+
+    /**
+     * Audit circuit L4: atomically-read (circuits, streams) pair from the
+     * same publish generation — for numeric consumers (snapshot counts)
+     * that must not mix a new circuit list with a stale stream list.
+     */
+    fun liveSnapshot(): Pair<List<LiveCircuit>, List<LiveStream>> =
+        synchronized(publishLock) { _circuits.value to _streams.value }
 
     companion object {
         /** Streams SUCCEEDED this long count as background / long-lived. */
