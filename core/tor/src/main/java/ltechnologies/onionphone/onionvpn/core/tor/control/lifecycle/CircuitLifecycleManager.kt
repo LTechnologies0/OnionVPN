@@ -741,22 +741,54 @@ class CircuitLifecycleManager(
 
     private fun closeAuthDomain(socksUser: String) {
         Timber.i("App gone — closing circuits for socks auth $socksUser")
-        if (control.isConnected) {
-            streams.values.filter { it.socksUsername == socksUser || it.info.socksUsername == socksUser }
-                .forEach { s ->
-                    control.closeStream(s.info.id, TorControlCatalog.StreamEndReason.DONE)
-                }
-            circuits.values.filter { it.socksUsername == socksUser }
-                .forEach { c ->
-                    pendingIdleClose.remove(c.info.id)
-                    control.closeCircuit(c.info.id, ifUnused = true)
-                }
+        // Audit circuit L3: the old body bypassed the keyed machinery —
+        // sequential blocking CLOSESTREAM/CLOSECIRCUIT on the reap
+        // coroutine (racing any in-flight idle-close for the same
+        // circuit) and dropped local entries regardless of Tor's ack.
+        if (!control.isConnected) {
+            // No classic control (Arti/disconnected): no ack is possible,
+            // so local forget is the only cleanup available.
+            streams.entries.removeIf { (_, v) ->
+                v.socksUsername == socksUser || v.info.socksUsername == socksUser
+            }
+            circuits.entries.removeIf { (_, v) -> v.socksUsername == socksUser }
+            publish()
+            return
         }
-        streams.entries.removeIf { (_, v) ->
-            v.socksUsername == socksUser || v.info.socksUsername == socksUser
+        // Streams: one async pass; each entry is dropped when its close
+        // attempt completes (ack or failure — refresh reconciles the rest).
+        val doomedStreams = streams.values
+            .filter { it.socksUsername == socksUser || it.info.socksUsername == socksUser }
+            .map { it.info.id }
+        if (doomedStreams.isNotEmpty()) {
+            scope.launch {
+                for (streamId in doomedStreams) {
+                    control.closeStream(streamId, TorControlCatalog.StreamEndReason.DONE)
+                        .onFailure {
+                            Timber.d(it, "CLOSESTREAM %s on app-gone reap", streamId)
+                        }
+                    streams.remove(streamId)
+                    publish()
+                }
+            }
         }
-        circuits.entries.removeIf { (_, v) -> v.socksUsername == socksUser }
-        publish()
+        // Circuits: routed through the keyed/coalesced close machinery.
+        // Entries drop on ack; a failed close retains the entry and the
+        // next GETINFO refresh reconciles it against Tor's live list.
+        circuits.values.filter { it.socksUsername == socksUser }
+            .forEach { c ->
+                val circuitId = c.info.id
+                scheduleCloseCircuit(
+                    circuitId,
+                    ifUnused = true,
+                    why = "app gone ($socksUser)",
+                    onClosed = {
+                        pendingIdleClose.remove(circuitId)
+                        circuits.remove(circuitId)
+                        publish()
+                    },
+                )
+            }
     }
 
     private fun registerPackageReceiver() {
