@@ -49,6 +49,8 @@ class OnionVpnService : VpnService() {
     private val executor = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "onionvpn-vpn").apply { isDaemon = true }
     }
+    /** Audit COR-5: serializes stopTunnel across executor/caller threads. */
+    private val stopLock = Any()
     private val protectBinder = object : android.os.Binder(), ISocketProtect {
         override fun protect(socket: Int): Boolean = this@OnionVpnService.protect(socket)
     }
@@ -603,7 +605,21 @@ class OnionVpnService : VpnService() {
         onionmasqBootstrapReady.value = false
     }
 
+    /**
+     * Audit COR-5: teardownSync/onDestroy/onRevoke fall back to calling
+     * stopTunnel DIRECTLY on the caller thread when the executor wait
+     * times out — while the executor task may still be inside stopTunnel
+     * mutating the same plain tun state (tunInterface/tunForwarder).
+     * synchronized is reentrant, so the executor task's own call is
+     * unaffected; a cross-thread direct call now serializes behind the
+     * in-flight teardown (which then runs a mostly-no-op second pass
+     * over already-nulled fields) instead of racing it.
+     */
     private fun stopTunnel(destroyService: Boolean = true) {
+        synchronized(stopLock) { stopTunnelLocked(destroyService) }
+    }
+
+    private fun stopTunnelLocked(destroyService: Boolean = true) {
         stopUnderlyingTracking()
         stopForwarder()
         tunInterface?.close()
