@@ -57,6 +57,16 @@ data class TunnelPreferences(
      */
     val dnsCryptQueryPadding: Boolean = true,
     /**
+     * User dnscrypt-proxy.toml fragment (DNSCrypt audit #3). The old TOML
+     * editor wrote the whole generated file directly, so edits vanished on
+     * the next start's regeneration. Now the editor edits this persisted,
+     * validated fragment; DnsCryptConfigWriter merges it at the end of the
+     * top-level table (before [blocked_names]) — TOML has no last-wins, so
+     * only additive allowlisted keys/sections are permitted and app-managed
+     * keys (proxy, listen_addresses, timeout, ...) are rejected.
+     */
+    val dnsCryptTomlUserFragment: String = "",
+    /**
      * When true, Connected establish fails unless Android Always-on VPN lockdown
      * is enabled for OnionVPN ([VpnService.isLockdownEnabled]).
      * DataStore default: ON for release, OFF for debug

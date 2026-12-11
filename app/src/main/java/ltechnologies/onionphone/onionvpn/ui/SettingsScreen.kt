@@ -83,7 +83,7 @@ fun SettingsScreen(
     onLoadDnsCryptToml: suspend () -> String,
     onSavePreferences: (TunnelPreferences, restartIfConnected: Boolean) -> Unit,
     onSaveTorrc: (String) -> Boolean,
-    onSaveDnsCryptToml: (String) -> Unit,
+    onSaveDnsCryptToml: (String) -> Boolean,
     /** Engine currently driving the tunnel, or null when idle. */
     activeEngine: TorEngine? = null,
     torSocksPort: () -> Int? = { null },
@@ -144,6 +144,7 @@ fun SettingsScreen(
     var torrcDraft by remember { mutableStateOf("") }
     var torrcSaveError by remember { mutableStateOf<String?>(null) }
     var tomlDraft by remember { mutableStateOf("") }
+    var tomlSaveError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val bridgeCtx = LocalContext.current
 
@@ -171,13 +172,25 @@ fun SettingsScreen(
         return
     }
     if (editingToml) {
+        // DNSCrypt audit #3: edits a validated fragment merged into the
+        // generated toml's top-level table (app-managed keys rejected).
         ConfigEditor(
-            title = "Edit dnscrypt-proxy.toml",
+            title = "Edit dnscrypt-proxy.toml fragment (extra options, allowlisted)",
             text = tomlDraft,
-            onTextChange = { tomlDraft = it },
+            onTextChange = {
+                tomlDraft = it
+                tomlSaveError = null
+            },
+            errorText = tomlSaveError,
             onSave = {
-                onSaveDnsCryptToml(tomlDraft)
-                editingToml = false
+                if (onSaveDnsCryptToml(tomlDraft)) {
+                    editingToml = false
+                } else {
+                    tomlSaveError =
+                        "Invalid fragment — only allowlisted additive options are permitted " +
+                            "(e.g. reject_ttl, disabled_server_names, [broken_implementations]); " +
+                            "app-managed keys like proxy/timeout are rejected."
+                }
             },
             onCancel = { editingToml = false },
         )
@@ -1622,7 +1635,7 @@ fun SettingsScreen(
             modifier = Modifier.fillMaxWidth(),
             shape = MaterialTheme.shapes.large,
         ) {
-            Text("Edit dnscrypt-proxy.toml")
+            Text("Edit dnscrypt-proxy.toml fragment")
         }
 
         Button(

@@ -8,7 +8,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
-import java.io.File
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -170,6 +169,13 @@ class MainViewModel @Inject constructor(
                                 prefs.torrcUserFragment
                             else -> current.torrcUserFragment
                         },
+                        // Same stale-draft guard for the dnscrypt.toml
+                        // fragment (its own editor path, DNSCrypt audit #3).
+                        dnsCryptTomlUserFragment = when {
+                            prefs.dnsCryptTomlUserFragment != previous.dnsCryptTomlUserFragment ->
+                                prefs.dnsCryptTomlUserFragment
+                            else -> current.dnsCryptTomlUserFragment
+                        },
                         killSwitchEnabled = true,
                     )
                 }
@@ -209,9 +215,14 @@ class MainViewModel @Inject constructor(
     suspend fun readTorrc(): String =
         preferencesStore.preferences.first().torrcUserFragment
 
-    suspend fun readDnsCryptToml(): String = withContext(Dispatchers.IO) {
-        dnsCrypt.configFile.takeIf { it.exists() }?.readText().orEmpty()
-    }
+    /**
+     * DNSCrypt audit #3: the editor edits the persisted user FRAGMENT
+     * (merged into the top-level table by DnsCryptConfigWriter), not the
+     * generated dnscrypt-proxy.toml — direct file writes vanished on the
+     * next start's regeneration.
+     */
+    suspend fun readDnsCryptToml(): String =
+        preferencesStore.preferences.first().dnsCryptTomlUserFragment
 
     /**
      * Validates + persists the torrc fragment; returns false (no persist)
@@ -242,17 +253,32 @@ class MainViewModel @Inject constructor(
         return true
     }
 
-    fun saveDnsCryptToml(content: String) {
+    /**
+     * Validates + persists the dnscrypt.toml fragment; returns false (no
+     * persist) when invalid so the editor keeps the draft open with an
+     * error (DNSCrypt audit #3, mirroring [saveTorrc]). On success a
+     * Connected/Blocking tunnel restarts so the regenerated toml picks
+     * the fragment up.
+     */
+    fun saveDnsCryptToml(content: String): Boolean {
+        val canonical = runCatching {
+            ltechnologies.onionphone.onionvpn.core.dnscrypt.config.DnsCryptConfigWriter
+                .validateUserFragment(content)
+        }.getOrElse { e ->
+            Timber.w(e, "dnscrypt.toml fragment rejected")
+            return false
+        }
         viewModelScope.launch {
             actionMutex.withLock {
-                withContext(Dispatchers.IO) { writeConfigFile(dnsCrypt.configFile, content) }
+                preferencesStore.update { it.copy(dnsCryptTomlUserFragment = canonical) }
                 if (snapshot.value.phase == TunnelPhase.Connected ||
                     snapshot.value.phase == TunnelPhase.Blocking
                 ) {
-                    enqueueRestartLocked(preferences.value)
+                    enqueueRestartLocked(preferencesStore.preferences.first())
                 }
             }
         }
+        return true
     }
 
     /**
@@ -287,8 +313,4 @@ class MainViewModel @Inject constructor(
         }
     }
 
-    private fun writeConfigFile(file: File, content: String) {
-        file.parentFile?.mkdirs()
-        file.writeText(content)
-    }
 }

@@ -170,6 +170,137 @@ class DnsCryptConfigWriterTest {
         assertTrue(config.contains("require_nofilter = true"))
     }
 
+    // Audit DNSCrypt #3: TOML fragment editor (validated, merged top-level).
+
+    @Test
+    fun fragment_mergedBeforeBlockedNamesSection() {
+        val fragment = "# mine\nreject_ttl = 600\n\n[broken_implementations]\nfragments_blocked = ['cisco']\n"
+        val config = DnsCryptConfigWriter.write(
+            configDirectory = "/tmp",
+            preferences = TunnelPreferences(dnsCryptTomlUserFragment = fragment),
+        )
+        assertTrue(config.contains("reject_ttl = 600"))
+        assertTrue(config.contains("[broken_implementations]"))
+        assertTrue(config.contains("fragments_blocked = ['cisco']"))
+        // Top-level insertion: fragment precedes [blocked_names] so its
+        // bare keys stay in the top-level table (not inside [static]).
+        assertTrue(
+            config.indexOf("reject_ttl = 600") < config.indexOf("[blocked_names]"),
+        )
+        assertTrue(
+            config.indexOf("[broken_implementations]") < config.indexOf("[blocked_names]"),
+        )
+    }
+
+    @Test
+    fun fragment_blankLeavesNoMarker() {
+        val config = DnsCryptConfigWriter.write(configDirectory = "/tmp")
+        assertFalse(config.contains("validated user fragment"))
+        assertEquals("", DnsCryptConfigWriter.validateUserFragment("  \n "))
+    }
+
+    @Test
+    fun fragment_allowlistedKeysAccepted() {
+        val canonical = DnsCryptConfigWriter.validateUserFragment(
+            """
+            cert_refresh_concurrency = 4
+            cert_ignore_timestamp = true
+            cache_neg_ttl = 60
+            disabled_server_names = ['cisco', 'google']
+            log_level = 2
+            blocked_query_response = 'hinfo'
+            """.trimIndent(),
+        )
+        assertTrue(canonical.contains("disabled_server_names = ['cisco', 'google']"))
+        assertTrue(canonical.contains("log_level = 2"))
+    }
+
+    @Test
+    fun fragment_deniedKeysRejected() {
+        val denied = listOf(
+            "proxy = 'socks5://x'",
+            "listen_addresses = ['127.0.0.1:53']",
+            "timeout = 5000",
+            "force_tcp = false",
+            "ignore_system_dns = false",
+            "server_names = ['cloudflare']",
+            "edns_client_subnet = ['1.2.3.0/24']",
+            "fallback_resolvers = ['8.8.8.8:53']",
+            "http_proxy = 'http://127.0.0.1:8080'",
+            "log_file = '/tmp/x.log'",
+            "netprobe_address = '9.9.9.9:53'",
+            "bootstrap_resolvers = ['9.9.9.9:53']",
+            "cache = false",
+        )
+        for (line in denied) {
+            try {
+                DnsCryptConfigWriter.validateUserFragment(line)
+                fail("expected rejection for: $line")
+            } catch (error: IllegalArgumentException) {
+                // expected
+            }
+        }
+    }
+
+    @Test
+    fun fragment_deniedSectionsRejected() {
+        val denied = listOf(
+            "[monitoring_ui]\nenabled = true",
+            "[local_doh]\npath = '/dns-query'",
+            "[blocked_names]\nblocked_names_file = 'x'",
+            "[anonymized_dns]\nskip_incompatible = false",
+            "[sources]\n",
+            "[static]\n",
+            "[query_log]\nfile = 'x'",
+        )
+        for (fragment in denied) {
+            try {
+                DnsCryptConfigWriter.validateUserFragment(fragment)
+                fail("expected rejection for section fragment: ${fragment.lineSequence().first()}")
+            } catch (error: IllegalArgumentException) {
+                // expected
+            }
+        }
+    }
+
+    @Test
+    fun fragment_malformedDuplicatesAndBadValuesRejected() {
+        val bad = listOf(
+            "reject_ttl = 600\nreject_ttl = 700", // duplicate key (TOML-fatal)
+            "[broken_implementations]\nfragments_blocked = ['a']\n[broken_implementations]\nfragments_blocked = ['b']",
+            "log_level = 9", // out of range
+            "reject_ttl = -1",
+            "cert_ignore_timestamp = yes",
+            "disabled_server_names = [unquoted]",
+            "blocked_query_response = 'a' # trailing comment",
+            "reject_ttl = { x = 1 }",
+            "unknown_key = 1",
+            "[broken_implementations]\nnot_a_key = ['a']",
+            "this is not toml",
+        )
+        for (fragment in bad) {
+            try {
+                DnsCryptConfigWriter.validateUserFragment(fragment)
+                fail("expected rejection for: ${fragment.replace("\n", " | ")}")
+            } catch (error: IllegalArgumentException) {
+                // expected
+            }
+        }
+    }
+
+    @Test
+    fun fragmentInvalidAtWriteTimeFailsClosed() {
+        try {
+            DnsCryptConfigWriter.write(
+                configDirectory = "/tmp",
+                preferences = TunnelPreferences(dnsCryptTomlUserFragment = "ignore_system_dns = false"),
+            )
+            fail("expected write-time fragment validation to throw")
+        } catch (error: IllegalArgumentException) {
+            assertTrue(error.message.orEmpty().contains("ignore_system_dns"))
+        }
+    }
+
     @Test
     fun onionmasqSidecarSocksPort_appearsInProxyLine() {
         val sidecar = 19050

@@ -309,7 +309,7 @@ private fun OnionVpnApp(
     onLoadTorrc: suspend () -> String,
     onLoadDnsCryptToml: suspend () -> String,
     onSaveTorrc: (String) -> Boolean,
-    onSaveDnsCryptToml: (String) -> Unit,
+    onSaveDnsCryptToml: (String) -> Boolean,
     torSocksPort: () -> Int?,
 ) {
     var selected by remember { mutableIntStateOf(0) }

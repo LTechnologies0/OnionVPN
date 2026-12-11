@@ -48,6 +48,7 @@ class TunnelPreferencesStore @Inject constructor(
         val requireDnssec = booleanPreferencesKey("dns_dnssec")
         val dnsAnonymized = booleanPreferencesKey("dns_anonymized")
         val dnsQueryPadding = booleanPreferencesKey("dns_query_padding")
+        val dnsTomlFragment = stringPreferencesKey("dnscrypt_toml_user_fragment")
         val requireOsLockdown = booleanPreferencesKey("require_os_lockdown")
         val firewallEnabled = booleanPreferencesKey("firewall_enabled")
         val firewallDefault = stringPreferencesKey("firewall_default")
@@ -107,6 +108,7 @@ class TunnelPreferencesStore @Inject constructor(
             prefs[Keys.requireDnssec] = toWrite.dnsCryptRequireDnssec
             prefs[Keys.dnsAnonymized] = toWrite.dnsCryptAnonymized
             prefs[Keys.dnsQueryPadding] = toWrite.dnsCryptQueryPadding
+            prefs[Keys.dnsTomlFragment] = toWrite.dnsCryptTomlUserFragment
             prefs[Keys.requireOsLockdown] = toWrite.requireOsLockdown
             prefs[Keys.firewallEnabled] = toWrite.firewallEnabled
             prefs[Keys.firewallDefault] = toWrite.firewallDefaultAction.name
@@ -164,6 +166,7 @@ class TunnelPreferencesStore @Inject constructor(
         dnsCryptRequireDnssec = this[Keys.requireDnssec] ?: true,
         dnsCryptAnonymized = this[Keys.dnsAnonymized] ?: false,
         dnsCryptQueryPadding = this[Keys.dnsQueryPadding] ?: true,
+        dnsCryptTomlUserFragment = this[Keys.dnsTomlFragment].orEmpty(),
         requireOsLockdown = this[Keys.requireOsLockdown] ?: !isDebuggable,
         // Via OVPN needs the interactive firewall; never leave OVPN mode with firewall off.
         firewallEnabled = when {
