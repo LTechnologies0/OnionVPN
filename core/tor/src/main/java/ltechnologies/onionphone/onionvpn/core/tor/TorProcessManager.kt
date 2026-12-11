@@ -9,6 +9,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
@@ -473,6 +474,10 @@ class TorProcessManager(
                         Result.success(Unit)
                     },
                     onFailure = { e ->
+                        // Audit circuit M1: never swallow cancellation — a
+                        // cancelled caller (STOP/revoke) must stay cancelled,
+                        // not continue as a plain failure up-stack.
+                        if (e is CancellationException) throw e
                         Timber.w(e, "Arti new-identity failed")
                         Result.failure(e)
                     },
@@ -497,6 +502,8 @@ class TorProcessManager(
                         Result.success(Unit)
                     },
                     onFailure = { e ->
+                        // Audit circuit M1: see Arti branch — rethrow cancellation.
+                        if (e is CancellationException) throw e
                         Timber.w(e, "NEWNYM failed")
                         Result.failure(e)
                     },

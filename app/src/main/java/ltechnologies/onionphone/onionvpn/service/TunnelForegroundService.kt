@@ -18,6 +18,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -751,6 +752,8 @@ class TunnelForegroundService : Service() {
                                             ).getOrThrow()
                                             rotatedOk = true
                                         }.onFailure {
+                                            // Audit circuit M1: never swallow cancellation.
+                                            if (it is CancellationException) throw it
                                             Timber.w(it, "DNSCrypt NEWNYM token rotate failed — epoch not bumped")
                                         }
                                     } else if (!dnsCrypt.isRunning()) {
@@ -800,6 +803,10 @@ class TunnelForegroundService : Service() {
                             }
                         } else {
                             val nym = tor.newNym()
+                            // Audit circuit M1: a STOP/revoke landing during
+                            // tor.newNym() must stop the rotate bookkeeping
+                            // here, not only inside TPM's runCatching folds.
+                            ensureActive()
                             if (nym.isSuccess) {
                                 // C Tor KeepAliveIsolateSOCKSAuth sticks on u{uid} until
                                 // username rotates — bump epoch only AFTER DNSCrypt token
@@ -847,6 +854,8 @@ class TunnelForegroundService : Service() {
                                         ).getOrThrow()
                                         rotatedOk = true
                                     }.onFailure {
+                                        // Audit circuit M1: never swallow cancellation.
+                                        if (it is CancellationException) throw it
                                         Timber.w(it, "DNSCrypt NEWNYM token rotate failed — epoch not bumped")
                                     }
                                 }
