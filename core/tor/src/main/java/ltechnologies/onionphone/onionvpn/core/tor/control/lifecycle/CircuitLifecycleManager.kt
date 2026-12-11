@@ -191,6 +191,13 @@ class CircuitLifecycleManager(
         // the cleared maps / republish after teardown.
         if (!running || !control.isConnected) return
         val generation = sessionGeneration.get()
+        // Audit circuit M5: entry snapshots taken BEFORE the GETINFO
+        // round-trips, so the retain step below only drops ids that are
+        // absent from the reply AND untouched by concurrent events
+        // since the snapshot (pre-collector snapshot race).
+        val circuitsAtStart = HashMap(circuits)
+        val streamsAtStart = HashMap(streams)
+        val pendingAtStart = HashMap(pendingIdleClose)
         runCatching {
             val circList = control.listCircuits()
             val streamList = control.listStreams()
@@ -206,7 +213,18 @@ class CircuitLifecycleManager(
                 val longLived = sticky || existing?.longLived == true ||
                     streamByCirc[c.id].orEmpty().any { streamLongLived(it.id, now) } ||
                     sids.size > 1
-                if (sids.isNotEmpty()) pendingIdleClose.remove(c.id)
+                if (sids.isNotEmpty()) {
+                    pendingIdleClose.remove(c.id)
+                } else if (!sticky && !longLived) {
+                    // Audit circuit M5: arm idle-close for streamless
+                    // ephemeral circuits discovered by polling (event
+                    // paths arm on stream end; refresh previously only
+                    // ever removed arms, so a failed close — or a
+                    // circuit first seen here — was never re-armed).
+                    pendingIdleClose.putIfAbsent(c.id, now + IDLE_GRACE_MS)
+                } else {
+                    pendingIdleClose.remove(c.id)
+                }
                 // Audit #11: cached hops now; async fill dispatched, never
                 // blocking this refresh on GeoIP GETINFOs.
                 val hops = cachedHopsOrSchedule(c.id, c.path, existing)
@@ -222,8 +240,21 @@ class CircuitLifecycleManager(
                 )
             }
             val liveIds = circList.map { it.id }.toSet()
-            circuits.keys.retainAll(liveIds)
-            pendingIdleClose.keys.retainAll(liveIds)
+            // Audit circuit M5: snapshot-diff retain — drop a stale id
+            // only when its current entry is still the pre-refresh
+            // snapshot entry (untouched by concurrent CIRC/STREAM
+            // events during the GETINFO round-trips). Entries created
+            // or updated meanwhile survive until the next refresh.
+            for (staleId in circuits.keys - liveIds) {
+                if (circuits[staleId] === circuitsAtStart[staleId]) {
+                    circuits.remove(staleId)
+                }
+            }
+            for (staleId in pendingIdleClose.keys - liveIds) {
+                if (pendingIdleClose[staleId] == pendingAtStart[staleId]) {
+                    pendingIdleClose.remove(staleId)
+                }
+            }
 
             for (s in streamList) {
                 val prev = streams[s.id]
@@ -237,7 +268,12 @@ class CircuitLifecycleManager(
                 )
             }
             val liveStreamIds = streamList.map { it.id }.toSet()
-            streams.keys.retainAll(liveStreamIds)
+            // Audit circuit M5: same snapshot-diff retain as circuits.
+            for (staleId in streams.keys - liveStreamIds) {
+                if (streams[staleId] === streamsAtStart[staleId]) {
+                    streams.remove(staleId)
+                }
+            }
             // Audit circuit M4: stale-generation refresh (stop raced us).
             if (generation == sessionGeneration.get()) publish()
         }.onFailure { Timber.d(it, "CircuitLifecycleManager refresh failed") }
@@ -535,7 +571,15 @@ class CircuitLifecycleManager(
      * 30s commands on the collector/poll threads. Never cancels the
      * in-flight job (transport-latch teardown hazard, see above).
      */
-    private fun scheduleCloseCircuit(circuitId: String, ifUnused: Boolean, why: String) {
+    private fun scheduleCloseCircuit(
+        circuitId: String,
+        ifUnused: Boolean,
+        why: String,
+        // Audit circuit M5: callers keep their pending/circuit entries
+        // until ack — onClosed forgets them, onCloseFailed re-arms.
+        onClosed: (() -> Unit)? = null,
+        onCloseFailed: (() -> Unit)? = null,
+    ) {
         if (!control.isConnected) return
         synchronized(closeLock) {
             if (pendingCloses[circuitId]?.isActive == true) return
@@ -543,8 +587,12 @@ class CircuitLifecycleManager(
                 runCatching { control.closeCircuit(circuitId, ifUnused) }
                     .onSuccess {
                         Timber.d("CLOSECIRCUIT IfUnused=%s %s (%s)", ifUnused, circuitId, why)
+                        onClosed?.invoke()
                     }
-                    .onFailure { Timber.d(it, "CLOSECIRCUIT %s skipped (%s)", circuitId, why) }
+                    .onFailure {
+                        Timber.d(it, "CLOSECIRCUIT %s skipped (%s)", circuitId, why)
+                        onCloseFailed?.invoke()
+                    }
             }
             pendingCloses[circuitId] = job
             job.invokeOnCompletion {
@@ -593,11 +641,40 @@ class CircuitLifecycleManager(
         // Only non-auth / ephemeral circuits get soft teardown.
         if (streamFailed) {
             // Async (#11): this runs inside the event collector.
-            scheduleCloseCircuit(circuitId, ifUnused = true, why = "stream FAILED")
-            circuits.remove(circuitId)
-            pendingIdleClose.remove(circuitId)
+            // Audit circuit M5: keep the circuit entry until Tor acks
+            // the close; a failed close re-arms idle-close instead of
+            // forgetting a circuit Tor still holds.
+            scheduleCloseCircuit(
+                circuitId,
+                ifUnused = true,
+                why = "stream FAILED",
+                onClosed = { forgetCircuitIfStillIdle(circuitId) },
+                onCloseFailed = { rearmIdleClose(circuitId) },
+            )
         } else {
             pendingIdleClose.putIfAbsent(circuitId, now + IDLE_GRACE_MS)
+        }
+    }
+
+    /**
+     * Audit circuit M5: ack-driven forget — drop the pending arm and the
+     * circuit entry ONLY when Tor acked the close AND the circuit is
+     * still idle-closable (a stream may have landed while in flight).
+     */
+    private fun forgetCircuitIfStillIdle(circuitId: String) {
+        pendingIdleClose.remove(circuitId)
+        val cur = circuits[circuitId] ?: return
+        if (cur.streamIds.isEmpty() && !cur.stickyAuth && !cur.longLived) {
+            circuits.remove(circuitId)
+            publish()
+        }
+    }
+
+    /** Audit circuit M5: failed close — re-arm one idle grace instead of forgetting. */
+    private fun rearmIdleClose(circuitId: String) {
+        val cur = circuits[circuitId] ?: return
+        if (cur.streamIds.isEmpty() && !cur.stickyAuth && !cur.longLived) {
+            pendingIdleClose[circuitId] = System.currentTimeMillis() + IDLE_GRACE_MS
         }
     }
 
@@ -609,13 +686,27 @@ class CircuitLifecycleManager(
         val now = System.currentTimeMillis()
         val due = pendingIdleClose.entries.filter { it.value <= now }.map { it.key }
         for (id in due) {
-            pendingIdleClose.remove(id)
-            val circ = circuits[id] ?: continue
-            if (circ.streamIds.isNotEmpty() || circ.stickyAuth || circ.longLived) continue
+            val circ = circuits[id]
+            if (circ == null) {
+                pendingIdleClose.remove(id)
+                continue
+            }
+            if (circ.streamIds.isNotEmpty() || circ.stickyAuth || circ.longLived) {
+                pendingIdleClose.remove(id)
+                continue
+            }
             // Async (#11): keyed/coalesced — a slow close no longer stalls
             // the poll loop behind the next due circuit's 30s command.
-            scheduleCloseCircuit(id, ifUnused = true, why = "idle grace")
-            circuits.remove(id)
+            // Audit circuit M5: entries stay until ack (the pending arm
+            // remains due meanwhile; duplicate flushes coalesce into the
+            // in-flight job). Failure re-arms via rearmIdleClose.
+            scheduleCloseCircuit(
+                id,
+                ifUnused = true,
+                why = "idle grace",
+                onClosed = { forgetCircuitIfStillIdle(id) },
+                onCloseFailed = { rearmIdleClose(id) },
+            )
         }
     }
 
