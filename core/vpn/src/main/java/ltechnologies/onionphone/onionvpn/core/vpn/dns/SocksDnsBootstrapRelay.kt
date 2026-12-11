@@ -15,6 +15,7 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.security.SecureRandom
 import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
@@ -77,6 +78,8 @@ class SocksDnsBootstrapRelay(
     private val hostnameResolver: ((String) -> String?)? = null,
 ) {
     private val running = AtomicBoolean(false)
+    /** Audit TLS-2: enabledProtocols failure is logged once per relay instance. */
+    private val protocolsFailureLogged = AtomicBoolean(false)
     private var udpSocket: DatagramSocket? = null
     private var tcpServer: ServerSocket? = null
     private var udpThread: Thread? = null
@@ -625,8 +628,19 @@ class SocksDnsBootstrapRelay(
                         true,
                     ) as javax.net.ssl.SSLSocket
                     ssl.useClientMode = true
+                    // Audit TLS-2: previously a silent runCatching — a platform
+                    // rejecting the protocol list fell back to defaults (incl.
+                    // possibly old TLS) with no trace. Log once per instance.
                     runCatching {
                         ssl.enabledProtocols = arrayOf("TLSv1.3", "TLSv1.2")
+                    }.onFailure { error ->
+                        if (protocolsFailureLogged.compareAndSet(false, true)) {
+                            Timber.w(
+                                error,
+                                "SocksDnsBootstrapRelay DoH rawSSL enabledProtocols " +
+                                    "rejected — platform TLS defaults in effect",
+                            )
+                        }
                     }
                     // Audit TLS-1: we speak plaintext HTTP/1.1 below, so ALPN
                     // must never negotiate h2 — an h2-selected server would
@@ -641,7 +655,17 @@ class SocksDnsBootstrapRelay(
                     val remSsl = remainingMs(deadlineNs)
                     if (remSsl <= 0L) return null
                     ssl.soTimeout = minOf(RAW_SSL_READ_CAP_MS, remSsl).toInt().coerceAtLeast(1)
-                    ssl.startHandshake()
+                    // Audit TLS-2: SO_TIMEOUT is per-read, so a handshake peer
+                    // trickling bytes just inside every window could pin this
+                    // worker past the shared 120s chain budget. The watchdog
+                    // closes the underlying socket at deadlineNs, unblocking
+                    // startHandshake. Cleaned up in the helper's finally.
+                    withHandshakeWatchdog(
+                        deadlineNs = deadlineNs,
+                        onTimeout = { runCatching { tcp.close() } },
+                    ) {
+                        ssl.startHandshake()
+                    }
                     val hv = HttpsURLConnection.getDefaultHostnameVerifier()
                     if (!hv.verify(endpoint.sniHost, ssl.session)) {
                         throw SSLPeerUnverifiedException("DoH hostname mismatch")
@@ -819,6 +843,38 @@ class SocksDnsBootstrapRelay(
             val port: Int = DEFAULT_DOH_PORT,
             val path: String = DEFAULT_DOH_PATH,
         )
+
+        /**
+         * Audit TLS-2: run [block] (a blocking TLS handshake) with a watchdog
+         * that invokes [onTimeout] at [deadlineNs] — closing the socket is
+         * what actually unblocks the handshake read. The single daemon
+         * scheduled thread is shut down in `finally`, including when [block]
+         * returns immediately (fast-path: future cancelled, socket untouched).
+         */
+        internal fun <T> withHandshakeWatchdog(
+            deadlineNs: Long,
+            onTimeout: () -> Unit,
+            block: () -> T,
+        ): T {
+            val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).coerceAtLeast(0L)
+            val watchdog = Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "doh-handshake-watchdog").apply { isDaemon = true }
+            }
+            return try {
+                val future = watchdog.schedule(
+                    { runCatching { onTimeout() } },
+                    remainingMs,
+                    TimeUnit.MILLISECONDS,
+                )
+                try {
+                    block()
+                } finally {
+                    future.cancel(false)
+                }
+            } finally {
+                watchdog.shutdownNow()
+            }
+        }
 
         /** Status + bounded body of a raw-leg HTTP response (TLS-1 diagnostics). */
         internal data class DohHttpResponse(

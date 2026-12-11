@@ -109,6 +109,68 @@ class DohRequestShapeTest {
         assertEquals('A', excerpt[3])
     }
 
+    /**
+     * Audit TLS-2: a peer trickling bytes (here: a silent loopback peer)
+     * must not pin the handshake past the shared deadline — the watchdog
+     * closes the socket and the blocked read fails promptly.
+     */
+    @Test
+    fun handshakeWatchdogUnblocksStuckReadAtDeadline() {
+        val server = java.net.ServerSocket(0)
+        try {
+            val client = java.net.Socket()
+            client.connect(java.net.InetSocketAddress("127.0.0.1", server.localPort), 2_000)
+            val error = java.util.concurrent.atomic.AtomicReference<Throwable?>()
+            val elapsed = java.util.concurrent.atomic.AtomicLong(0)
+            val worker = Thread {
+                val started = System.nanoTime()
+                try {
+                    SocksDnsBootstrapRelay.withHandshakeWatchdog(
+                        deadlineNs = System.nanoTime() + 600_000_000L, // 600ms
+                        onTimeout = { runCatching { client.close() } },
+                    ) {
+                        client.getInputStream().read() // peer never sends
+                    }
+                } catch (t: Throwable) {
+                    error.set(t)
+                } finally {
+                    elapsed.set((System.nanoTime() - started) / 1_000_000L)
+                }
+            }.apply { isDaemon = true; start() }
+            server.accept() // complete the TCP handshake; then stay silent
+            worker.join(5_000L)
+            assertFalse("worker still blocked past watchdog deadline", worker.isAlive)
+            assertTrue(
+                "expected socket failure, got ${error.get()}",
+                error.get() is java.io.IOException,
+            )
+            assertTrue("elapsed=${elapsed.get()}ms", elapsed.get() < 3_000L)
+            runCatching { client.close() }
+        } finally {
+            runCatching { server.close() }
+        }
+    }
+
+    @Test
+    fun handshakeWatchdogFastPathLeavesSocketOpen() {
+        val server = java.net.ServerSocket(0)
+        try {
+            val client = java.net.Socket()
+            client.connect(java.net.InetSocketAddress("127.0.0.1", server.localPort), 2_000)
+            val result = SocksDnsBootstrapRelay.withHandshakeWatchdog(
+                deadlineNs = System.nanoTime() + 60_000_000_000L, // 60s
+                onTimeout = { runCatching { client.close() } },
+            ) {
+                "handshaken"
+            }
+            assertEquals("handshaken", result)
+            assertFalse("watchdog must cancel on fast-path return", client.isClosed)
+            runCatching { client.close() }
+        } finally {
+            runCatching { server.close() }
+        }
+    }
+
     /** A query (RD, optionally AD/CD) + EDNS OPT(1232, DO=1). */
     private fun ednsQuery(adCd: Boolean): ByteArray {
         val flags = if (adCd) 0x0130 else 0x0100 // RD | AD | CD
