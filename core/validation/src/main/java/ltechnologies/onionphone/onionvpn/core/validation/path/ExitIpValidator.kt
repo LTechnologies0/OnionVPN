@@ -5,7 +5,6 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import androidx.core.content.getSystemService
 import java.io.ByteArrayOutputStream
-import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
@@ -39,7 +38,6 @@ object ExitIpValidator {
     private const val TOR_CHECK_URL = "https://check.torproject.org/api/ip"
     /** Exit-ip JSON is ~200 bytes; cap guards against unbounded .string() allocation. */
     private const val MAX_RESPONSE_BYTES = 64 * 1024
-    private val IPV4_REGEX = Regex("""^(\d{1,3}\.){3}\d{1,3}$""")
     /** Single-entry client cache keyed by (host, port); displaced clients evicted. */
     private val cachedClient = AtomicReference<Pair<Pair<String, Int>, OkHttpClient>?>(null)
 
@@ -312,43 +310,88 @@ object ExitIpValidator {
         }.toSet()
     }
 
+    /**
+     * Audit ADR-1: integer/byte-range classification on STRICT literal
+     * parses only. The previous implementation ran the remote-JSON egress
+     * string through `InetAddress.getByName` after a permissive regex
+     * (accepted `999.`/leading zeros): getByName falls back to a clearnet
+     * DNS lookup for non-literals — a hostile exit could put an arbitrary
+     * name in the JSON `IP` field and make the device resolve it (Android
+     * resolver behavior under an active VPN = hypothesis, needs device
+     * verify). It also fail-opened (`false`) on parse exceptions, treated
+     * ALL of 100/8 as CGNAT (only 100.64.0.0/10 is), and used textual
+     * `fc`/`fd` IPv6 prefixes. Unparseable input now fails CLOSED
+     * (private/local): egress garbage fails the kill-switch check, and
+     * Android LinkProperties hostAddresses are canonical literals that
+     * always parse — verdicts for valid inputs are unchanged.
+     */
     private fun isOnionVpnVirtual(host: String): Boolean {
-        if (host == TunnelEndpoints.VPN_CLIENT_ADDRESS) return true
-        if (host == TunnelEndpoints.VPN_CLIENT_ADDRESS_V6) return true
-        if (host.startsWith("10.8.0.")) return true
-        if (host.startsWith("fd00:8:8:8:", ignoreCase = true)) return true
-        // IPv4 link-local / IPv6 ULA often appear on VPN LinkProperties (not ISP egress).
-        if (host.startsWith("169.254.")) return true
-        if (host.startsWith("fc", ignoreCase = true) || host.startsWith("fd", ignoreCase = true)) {
+        TunnelEndpoints.parseIpv4Literal(host)?.let { ip ->
+            val a = (ip ushr 24) and 0xff
+            val b = (ip ushr 16) and 0xff
+            val c = (ip ushr 8) and 0xff
+            // VPN TUN 10.8.0.0/24.
+            if (a == 10 && b == 8 && c == 0) return true
+            // IPv4 link-local often appears on VPN LinkProperties (not ISP egress).
+            if (a == 169 && b == 254) return true
+            // CGNAT 100.64.0.0/10 exactly.
+            if (a == 100 && b in 64..127) return true
+            return false
+        }
+        val bytes = TunnelEndpoints.parseIpv6LiteralBytes(host.substringBefore('%'))
+            ?: return false
+        // TUN ULA fd00:8:8:8::/64.
+        if (bytes[0] == 0xfd.toByte() && bytes[1].toInt() == 0 &&
+            bytes[2].toInt() == 8 && bytes[3].toInt() == 8 &&
+            bytes[4].toInt() == 8 && bytes[5].toInt() == 8
+        ) {
             return true
         }
-        if (host.startsWith("100.")) {
-            val parts = host.split('.')
-            if (parts.size == 4) {
-                val second = parts[1].toIntOrNull() ?: return false
-                return second in 64..127
-            }
-        }
-        return false
+        // Any ULA fc00::/7 (OS/CM noise on the VPN iface, never ISP egress).
+        return isUlaV6(bytes)
     }
 
     fun isPrivateOrLocal(host: String): Boolean {
-        if (host == "::1" || host == "127.0.0.1" || host.startsWith("127.")) return true
-        if (host.startsWith("fe80:", ignoreCase = true)) return true
-        if (host.startsWith("fc", ignoreCase = true) || host.startsWith("fd", ignoreCase = true)) {
-            return true
+        TunnelEndpoints.parseIpv4Literal(host)?.let { ip ->
+            return isPrivateV4(ip)
         }
-        if (!IPV4_REGEX.matches(host)) {
-            return false
+        val bytes = TunnelEndpoints.parseIpv6LiteralBytes(host.substringBefore('%'))
+            ?: return true // fail-closed (ADR-1): not a literal IP at all
+        return isPrivateV6(bytes)
+    }
+
+    /** RFC 1918 + loopback + link-local + unspecified + exact CGNAT /10. */
+    private fun isPrivateV4(ip: Int): Boolean {
+        val a = (ip ushr 24) and 0xff
+        val b = (ip ushr 16) and 0xff
+        return a == 0 || // 0.0.0.0/8 unspecified
+            a == 10 || // 10.0.0.0/8
+            a == 127 || // loopback /8
+            (a == 172 && b in 16..31) || // 172.16.0.0/12
+            (a == 192 && b == 168) || // 192.168.0.0/16
+            (a == 169 && b == 254) || // link-local /16
+            (a == 100 && b in 64..127) // CGNAT 100.64.0.0/10 ONLY (not all 100/8)
+    }
+
+    private fun isUlaV6(bytes: ByteArray): Boolean =
+        (bytes[0].toInt() and 0xfe) == 0xfc // fc00::/7
+
+    private fun isPrivateV6(bytes: ByteArray): Boolean {
+        // ::ffff:0:0/96 v4-mapped — classify by the embedded IPv4.
+        if (bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte() &&
+            (0 until 10).all { bytes[it].toInt() == 0 }
+        ) {
+            val v4 = ((bytes[12].toInt() and 0xff) shl 24) or
+                ((bytes[13].toInt() and 0xff) shl 16) or
+                ((bytes[14].toInt() and 0xff) shl 8) or
+                (bytes[15].toInt() and 0xff)
+            return isPrivateV4(v4)
         }
-        return try {
-            val addr = InetAddress.getByName(host)
-            addr.isAnyLocalAddress || addr.isLoopbackAddress ||
-                addr.isLinkLocalAddress || addr.isSiteLocalAddress ||
-                isOnionVpnVirtual(host) ||
-                host.startsWith("100.")
-        } catch (_: Exception) {
-            false
-        }
+        if (bytes.all { it.toInt() == 0 }) return true // :: unspecified
+        val loopback = bytes[15].toInt() == 1 && (0 until 15).all { bytes[it].toInt() == 0 }
+        if (loopback) return true // ::1
+        // fe80::/10 link-local (mask after unsigned widening — 0xfe sign-extends).
+        if ((bytes[0].toInt() and 0xff) == 0xfe && (bytes[1].toInt() and 0xc0) == 0x80) return true
+        return isUlaV6(bytes)
     }
 }
