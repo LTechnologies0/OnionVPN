@@ -9,6 +9,8 @@ import android.os.Process
 import androidx.core.content.ContextCompat
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -88,6 +90,13 @@ class CircuitLifecycleManager(
     private val closeLock = Any()
     private val pendingCloses = ConcurrentHashMap<String, Job>()
 
+    // Audit circuit M4: session generation captured at keyed-job launch.
+    // stop() bumps it (instead of cancelling the supervisor, which would
+    // interrupt in-flight control commands — see never-cancel contract
+    // above); completions/relaunches/publishes from a stale generation
+    // become no-ops on the recreated session.
+    private val sessionGeneration = AtomicInteger(0)
+
     private val countryLookup = RelayCountryLookup(control, torDataDirectory)
 
     private val _circuits = MutableStateFlow<List<LiveCircuit>>(emptyList())
@@ -138,11 +147,18 @@ class CircuitLifecycleManager(
 
     fun stop() {
         running = false
+        // Audit circuit M4: invalidate in-flight keyed jobs by generation
+        // instead of cancelling the supervisor. Cancelling mid-command
+        // interrupts the transport latch and tears the control socket
+        // down (never-cancel contract above); detached hops/close jobs
+        // run to completion but their publish/relaunch is a no-op once
+        // the generation is stale. The scope therefore survives across
+        // stop/start cycles; events/poll loops are cancelled directly.
+        sessionGeneration.incrementAndGet()
         eventsJob?.cancel()
         eventsJob = null
         pollJob?.cancel()
         pollJob = null
-        supervisor.cancel()
         unregisterPackageReceiver()
         streams.clear()
         circuits.clear()
@@ -171,7 +187,10 @@ class CircuitLifecycleManager(
     }
 
     private fun refreshFromGetInfoSync() {
-        if (!control.isConnected) return
+        // Audit circuit M4: a refresh racing stop() must not repopulate
+        // the cleared maps / republish after teardown.
+        if (!running || !control.isConnected) return
+        val generation = sessionGeneration.get()
         runCatching {
             val circList = control.listCircuits()
             val streamList = control.listStreams()
@@ -219,7 +238,8 @@ class CircuitLifecycleManager(
             }
             val liveStreamIds = streamList.map { it.id }.toSet()
             streams.keys.retainAll(liveStreamIds)
-            publish()
+            // Audit circuit M4: stale-generation refresh (stop raced us).
+            if (generation == sessionGeneration.get()) publish()
         }.onFailure { Timber.d(it, "CircuitLifecycleManager refresh failed") }
     }
 
@@ -254,8 +274,13 @@ class CircuitLifecycleManager(
      * only after Tor's ack (or failure, which is logged — unsurfaced
      * failures are the explicit contract of a fire-and-forget Job).
      */
-    fun closeCircuitAsync(id: String, ifUnused: Boolean = true): Job = scope.launch {
-        closeCircuit(id, ifUnused).onFailure { Timber.w(it, "closeCircuit %s failed", id) }
+    fun closeCircuitAsync(id: String, ifUnused: Boolean = true): Job {
+        // Audit circuit M4: the scope is no longer cancelled by stop(), so
+        // refuse to launch control IO from a stopped manager explicitly.
+        if (!running) return Job().also { it.cancel() }
+        return scope.launch {
+            closeCircuit(id, ifUnused).onFailure { Timber.w(it, "closeCircuit %s failed", id) }
+        }
     }
 
     /**
@@ -279,8 +304,12 @@ class CircuitLifecycleManager(
     }
 
     /** Async EXTENDCIRCUIT for main-thread/UI callers (audit #17). */
-    fun extendNewCircuitAsync(): Job = scope.launch {
-        extendNewCircuit().onFailure { Timber.w(it, "extendNewCircuit failed") }
+    fun extendNewCircuitAsync(): Job {
+        // Audit circuit M4: see closeCircuitAsync — no launches while stopped.
+        if (!running) return Job().also { it.cancel() }
+        return scope.launch {
+            extendNewCircuit().onFailure { Timber.w(it, "extendNewCircuit failed") }
+        }
     }
 
     private fun onStreamEvent(event: TorControlEvent.Stream) {
@@ -461,29 +490,43 @@ class CircuitLifecycleManager(
      * work is conflated via [hopsWanted] re-checks instead.
      */
     private fun launchHopsLocked(circuitId: String) {
+        // Audit circuit M4: capture the session generation; a stop() (which
+        // bumps it) turns this job's completion/relaunch/publish into a
+        // no-op instead of cancelling the job mid-GETINFO.
+        val generation = sessionGeneration.get()
+        val fetchedPath = AtomicReference<String?>()
         val job = scope.launch {
-            val path = hopsWanted[circuitId] ?: return@launch
-            val hops = runCatching { countryLookup.hopsForPath(path) }
-                .getOrDefault(emptyList())
-            val live = circuits[circuitId]
-            if (live != null && live.info.path == path && hops.isNotEmpty()) {
-                circuits[circuitId] = live.copy(hops = hops)
-                publish()
-            }
-            synchronized(hopsLock) {
-                // Only this job can be registered for circuitId here:
-                // scheduleHops launches only when none is active, and
-                // the chained relaunch below happens in this same lock.
-                hopsJobs.remove(circuitId)
-                val wanted = hopsWanted[circuitId]
-                when {
-                    wanted == null -> Unit
-                    wanted == path -> hopsWanted.remove(circuitId, path)
-                    else -> launchHopsLocked(circuitId)
+            val path = hopsWanted[circuitId]
+            fetchedPath.set(path)
+            if (path != null) {
+                val hops = runCatching { countryLookup.hopsForPath(path) }
+                    .getOrDefault(emptyList())
+                val live = circuits[circuitId]
+                if (generation == sessionGeneration.get() &&
+                    live != null && live.info.path == path && hops.isNotEmpty()
+                ) {
+                    circuits[circuitId] = live.copy(hops = hops)
+                    publish()
                 }
             }
         }
         hopsJobs[circuitId] = job
+        job.invokeOnCompletion {
+            synchronized(hopsLock) {
+                // Identity removal (audit circuit M4): only unregister if
+                // THIS job is still the registered one. A stale-generation
+                // job completing after stop()/start() must not evict the
+                // new session's job — and must not relaunch for its id.
+                if (!hopsJobs.remove(circuitId, job)) return@synchronized
+                if (generation != sessionGeneration.get()) return@synchronized
+                val wanted = hopsWanted[circuitId]
+                when {
+                    wanted == null -> Unit
+                    wanted == fetchedPath.get() -> hopsWanted.remove(circuitId, wanted)
+                    else -> launchHopsLocked(circuitId)
+                }
+            }
+        }
     }
 
     /**
@@ -506,7 +549,10 @@ class CircuitLifecycleManager(
             pendingCloses[circuitId] = job
             job.invokeOnCompletion {
                 synchronized(closeLock) {
-                    if (pendingCloses[circuitId] === job) pendingCloses.remove(circuitId)
+                    // Audit circuit M4: identity removal — a stale job
+                    // completing after stop() cleared the map must not
+                    // evict a new session's close for the same circuit.
+                    pendingCloses.remove(circuitId, job)
                 }
             }
         }
@@ -653,6 +699,8 @@ class CircuitLifecycleManager(
     }
 
     private fun publish() {
+        // Audit circuit M4: never republish after stop() cleared state.
+        if (!running) return
         _circuits.value = circuits.values.sortedBy { it.info.id }
         _streams.value = streams.values.sortedBy { it.info.id }
     }
