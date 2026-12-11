@@ -158,6 +158,23 @@ object DnsCryptConfigWriter {
             }
             kept
         }
+        if (!isAuto) {
+            // Audit DNSCrypt #8: make the DoH-static bypass explicit instead
+            // of silent. Upstream loadSources pre-seeds [static] stamps
+            // before the source filters run, so doh_servers=false does NOT
+            // exclude a DoH-only pick's static DoH stamp.
+            val dohOnly = effectiveList.filter { name ->
+                val entry = DnsCryptPublicResolvers.byName[name]
+                entry != null && entry.stamps.none { DnsCryptPublicResolvers.isDnsCryptProtocolStamp(it) }
+            }
+            if (dohOnly.isNotEmpty()) {
+                Timber.w(
+                    "DNSCrypt: %s have no DNSCrypt-protocol stamp — static DoH stamp used despite " +
+                        "doh_servers=false (upstream statics bypass the source filter)",
+                    dohOnly.joinToString(","),
+                )
+            }
+        }
         val serverNamesBlock = if (isAuto) {
             "# server_names omitted — use every resolver matching require_* filters"
         } else {
@@ -201,6 +218,11 @@ object DnsCryptConfigWriter {
             # Tor exits + hev IPv6 are slower/flakier than IPv4 — force A-only.
             block_ipv6 = true
             # Prefer classic DNSCrypt stamps over DoH (DoH = TLS to system CA).
+            # NOTE (audit DNSCrypt #8): this filter only applies to SOURCE-
+            # parsed servers. Upstream loadSources pre-seeds static stamps
+            # before filtering, so a DoH-only named pick still uses its
+            # static DoH stamp — the writer warns explicitly for those names
+            # instead of pretending doh_servers=false excludes them.
             dnscrypt_servers = true
             doh_servers = false
             odoh_servers = false
@@ -337,10 +359,37 @@ ${if (preferences.dnsCryptAnonymized) {
     fun stampFor(serverName: String): String {
         val resolved = DnsCryptPublicResolvers.resolveName(serverName)
         if (resolved == DnsCryptPublicResolvers.AUTO) {
-            return DnsCryptPublicResolvers.byName.getValue("cloudflare").stamps.first()
+            return pickStamp(
+                DnsCryptPublicResolvers.byName.getValue("cloudflare").stamps,
+                preferences = null,
+            ) ?: DnsCryptPublicResolvers.byName.getValue("cloudflare").stamps.first()
         }
-        return DnsCryptPublicResolvers.byName[resolved]?.stamps?.first()
-            ?: DnsCryptPublicResolvers.byName.getValue("cloudflare").stamps.first()
+        return pickStamp(
+            DnsCryptPublicResolvers.byName[resolved]?.stamps.orEmpty(),
+            preferences = null,
+        ) ?: DnsCryptPublicResolvers.byName.getValue("cloudflare").stamps.first()
+    }
+
+    /**
+     * Stamp choice priority (audit DNSCrypt #8): satisfying+DNSCrypt-protocol
+     * > satisfying > DNSCrypt-protocol > first. Classic DNSCrypt stamps
+     * (`sdns://AQ…`) are preferred over DoH (`sdns://Ag…`) because the
+     * generated config sets `doh_servers = false` — although note upstream
+     * [static] stamps bypass that source filter (loadSources pre-seeds
+     * them), so a DoH-only catalog entry still resolves via its static DoH
+     * stamp; the writer warns explicitly for those names.
+     */
+    internal fun pickStamp(stamps: List<String>, preferences: TunnelPreferences?): String? {
+        if (stamps.isEmpty()) return null
+        val satisfying = if (preferences == null) {
+            stamps
+        } else {
+            stamps.filter { stamp -> satisfiesRequiredProps(stampProps(stamp), preferences) }
+        }
+        return satisfying.firstOrNull { DnsCryptPublicResolvers.isDnsCryptProtocolStamp(it) }
+            ?: satisfying.firstOrNull()
+            ?: stamps.firstOrNull { DnsCryptPublicResolvers.isDnsCryptProtocolStamp(it) }
+            ?: stamps.firstOrNull()
     }
 
     /**
@@ -351,10 +400,7 @@ ${if (preferences.dnsCryptAnonymized) {
     internal fun stampFor(serverName: String, preferences: TunnelPreferences): String {
         val resolved = DnsCryptPublicResolvers.resolveName(serverName)
         val entry = DnsCryptPublicResolvers.byName[resolved] ?: return stampFor(serverName)
-        return entry.stamps.firstOrNull { stamp ->
-            satisfiesRequiredProps(stampProps(stamp), preferences)
-        } ?: entry.stamps.firstOrNull()
-            ?: stampFor(serverName)
+        return pickStamp(entry.stamps, preferences) ?: stampFor(serverName)
     }
 
     // Stamp informal-properties bits (DNSCrypt stamp spec; byte 1..8 of the

@@ -301,6 +301,57 @@ class DnsCryptConfigWriterTest {
         }
     }
 
+    // Audit DNSCrypt #8: stamp preference (AQ over DoH; statics bypass filter).
+
+    @Test
+    fun pickStamp_prefersDnsCryptProtocolOverDoH() {
+        val doh = DnsCryptConfigWriter.stampFor("cloudflare") // DoH-only catalog entry
+        val aq = DnsCryptConfigWriter.stampFor("adguard-dns") // DNSCrypt-protocol
+        assertTrue(DnsCryptPublicResolvers.isDnsCryptProtocolStamp(aq))
+        assertFalse(DnsCryptPublicResolvers.isDnsCryptProtocolStamp(doh))
+        assertEquals(aq, DnsCryptConfigWriter.pickStamp(listOf(doh, aq), preferences = null))
+        assertEquals(aq, DnsCryptConfigWriter.pickStamp(listOf(aq, doh), preferences = null))
+    }
+
+    @Test
+    fun pickStamp_satisfyingBeatsNonSatisfyingDnsCrypt() {
+        val filteringAq = DnsCryptConfigWriter.stampFor("adguard-dns") // props 3
+        val unfilteredAq = DnsCryptConfigWriter.stampFor("adguard-dns-unfiltered") // props 7
+        val prefs = TunnelPreferences(dnsCryptRequireNoFilter = true)
+        assertEquals(
+            unfilteredAq,
+            DnsCryptConfigWriter.pickStamp(listOf(filteringAq, unfilteredAq), preferences = prefs),
+        )
+        // Satisfying DoH (cloudflare props 7) beats non-satisfying AQ:
+        // require_* compliance outranks protocol preference.
+        val satisfyingDoh = DnsCryptConfigWriter.stampFor("cloudflare")
+        assertEquals(
+            satisfyingDoh,
+            DnsCryptConfigWriter.pickStamp(listOf(filteringAq, satisfyingDoh), preferences = prefs),
+        )
+    }
+
+    @Test
+    fun pickStamp_emptyReturnsNull() {
+        assertEquals(null, DnsCryptConfigWriter.pickStamp(emptyList(), preferences = null))
+    }
+
+    @Test
+    fun dohOnlyPick_keptWithStaticDoHStampExplicitly() {
+        // Default selection: cloudflare is DoH-only in the catalog. Its
+        // static stamp is used despite doh_servers=false (upstream statics
+        // bypass the source filter) — behavior is explicit (Timber warning
+        // at write time), and AQ peers cs-de/cs-nl hedge the TLS-over-Tor
+        // flakiness via ensureTorFriendlyServers.
+        val config = DnsCryptConfigWriter.write(configDirectory = "/tmp")
+        assertTrue(config.contains("doh_servers = false"))
+        val cloudflareStatic = config.lineSequence()
+            .zipWithNext()
+            .firstOrNull { (a, _) -> a.contains("[static.'cloudflare']") }
+            ?.second.orEmpty()
+        assertTrue(cloudflareStatic.contains("stamp = 'sdns://Ag"))
+    }
+
     @Test
     fun onionmasqSidecarSocksPort_appearsInProxyLine() {
         val sidecar = 19050
