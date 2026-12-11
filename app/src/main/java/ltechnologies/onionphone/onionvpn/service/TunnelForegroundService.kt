@@ -118,6 +118,20 @@ class TunnelForegroundService : Service() {
     @Volatile private var identityRefreshing: Boolean = false
     /** Soft UI/service debounce for C Tor NEWNYM (Tor defers ~10s, returns 250 OK). */
     @Volatile private var lastLittleTNewNymMs: Long = 0L
+    /**
+     * Audit circuit M2: a failure deferred by [handleFailureLocked] while an
+     * identity refresh / Tor maintenance window is open. Resume/cache-clear
+     * escalations launch into exactly that window — the deferral must not
+     * drop them silently. Replayed from the throughput tick (mirrors
+     * [pendingNetworkRecover]) once maintenance + identity refresh clear.
+     */
+    private data class PendingTunnelFailure(
+        val message: String,
+        val fromValidation: Boolean,
+        val validations: List<ValidationCheck>,
+        val stopTorProcesses: Boolean,
+    )
+    @Volatile private var pendingTunnelFailure: PendingTunnelFailure? = null
     private var preferences = TunnelPreferences()
     private var runtimePorts: TunnelRuntimePorts? = null
     private val bandwidthSampler by lazy { TorBandwidthSampler(applicationInfo.uid) }
@@ -1746,9 +1760,19 @@ class TunnelForegroundService : Service() {
             phase == TunnelPhase.Validating
         // Never leave Starting* stuck: defer only once Connected (NEWNYM / soft recover).
         if (!bootstrapping && (identityRefreshing || tor.isInMaintenance)) {
+            // Audit circuit M2: record instead of dropping — replayed from
+            // the throughput tick once the window closes.
+            pendingTunnelFailure = PendingTunnelFailure(
+                message = message,
+                fromValidation = fromValidation,
+                validations = validations,
+                stopTorProcesses = stopTorProcesses,
+            )
             Timber.i("handleFailure deferred — identity/maintenance (%s)", message)
             return
         }
+        // This invocation supersedes any earlier deferred failure.
+        pendingTunnelFailure = null
         Timber.e("Tunnel failure: $message (stopTor=$stopTorProcesses fromValidation=$fromValidation)")
         // Keep wake lock in Blocking (Tor may still run); only release on full teardown.
         stopThroughputUpdates()
@@ -1900,6 +1924,8 @@ class TunnelForegroundService : Service() {
             newNymJob?.cancel()
             newNymJob = null
             identityRefreshing = false
+            // Audit circuit M2: a deferred failure must not outlive STOP.
+            pendingTunnelFailure = null
             validationJob?.cancel()
             validationJob = null
             stopThroughputUpdates()
@@ -2247,6 +2273,25 @@ class TunnelForegroundService : Service() {
                     maybeScheduleBlockingRecovery(fromAlwaysOn = OnionVpnService.vpnAlwaysOn.value)
                 }
                 if (phase == TunnelPhase.Connected && !tor.isInMaintenance) {
+                    // Audit circuit M2: replay a failure deferred during the
+                    // identity-refresh/maintenance window (mirrors
+                    // pendingNetworkRecover below). Skip the rest of this
+                    // tick — handleFailure may have left Connected.
+                    val deferredFailure = pendingTunnelFailure
+                    if (deferredFailure != null && !identityRefreshing) {
+                        pendingTunnelFailure = null
+                        Timber.i(
+                            "Replaying deferred tunnel failure after maintenance (%s)",
+                            deferredFailure.message,
+                        )
+                        handleFailure(
+                            message = deferredFailure.message,
+                            fromValidation = deferredFailure.fromValidation,
+                            validations = deferredFailure.validations,
+                            stopTorProcesses = deferredFailure.stopTorProcesses,
+                        )
+                        continue
+                    }
                     if (pendingNetworkRecover) {
                         recoverUnderlyingNetwork(fromPending = true)
                     }
