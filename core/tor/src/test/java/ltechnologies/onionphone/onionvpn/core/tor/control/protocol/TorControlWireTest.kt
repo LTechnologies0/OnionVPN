@@ -115,6 +115,17 @@ class TorControlWireTest {
         assertEquals("\"unterminated", TorControlWire.stripAndDecodeQuoted("\"unterminated"))
     }
 
+    /** Audit circuit M6: only a Tor-reached reply line (552…) counts. */
+    @Test
+    fun isNewNymRateLimitedError_cases() {
+        assertTrue(TorControlWire.isNewNymRateLimitedError(java.io.IOException("552 Rate limiting NEWNYM request")))
+        assertTrue(TorControlWire.isNewNymRateLimitedError(java.io.IOException("552")))
+        assertFalse(TorControlWire.isNewNymRateLimitedError(java.io.IOException("Tor control not connected")))
+        assertFalse(TorControlWire.isNewNymRateLimitedError(java.io.IOException("control command timeout: SIGNAL")))
+        assertFalse(TorControlWire.isNewNymRateLimitedError(java.io.IOException(" 552 leading space")))
+        assertFalse(TorControlWire.isNewNymRateLimitedError(null))
+    }
+
     @Test
     fun requireId_andFingerprint() {
         assertEquals("517", TorControlWire.requireCircuitOrStreamId("517"))

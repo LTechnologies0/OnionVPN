@@ -95,6 +95,22 @@ class TorControlOperationsTest {
         }
     }
 
+    /**
+     * Audit circuit M6: a local failure (control down — Tor never saw the
+     * command) must NOT stamp the NEWNYM limiter; only success and
+     * Tor-reached 552 replies consume the window.
+     */
+    @Test
+    fun newNymRateLimited_controlDownDoesNotStamp() {
+        val transport = ltechnologies.onionphone.onionvpn.core.tor.control.transport
+            .TorControlTransport(onAsyncPayload = {}, onReaderEnded = {})
+        val ops = TorControlOperations(transport, refreshInfo = {})
+        assertEquals(0L, ops.nextNewNymAllowedMs())
+        val result = ops.newNymRateLimited()
+        assertTrue(result.isFailure)
+        assertEquals(0L, ops.nextNewNymAllowedMs())
+    }
+
     /** Audit #14: already-gone classification shared by close paths. */
     @Test
     fun isUnknownCircuitMessage_cases() {

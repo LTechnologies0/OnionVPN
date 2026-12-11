@@ -704,8 +704,13 @@ class TunnelForegroundService : Service() {
                     }
                 } else if (preferences.torEngine == TorEngine.LITTLE_T) {
                     // Soft debounce — SocksPort stays up (C Tor defers NEWNYM).
-                    val wait = lastLittleTNewNymMs + LITTLE_T_NEWNYM_SOFT_DEBOUNCE_MS -
-                        System.currentTimeMillis()
+                    // Audit circuit M6: also honor the ops-limiter stamp —
+                    // a Tor-552 failure stamps ops (Tor consumed its
+                    // window) but not the service stamp below.
+                    val wait = maxOf(
+                        lastLittleTNewNymMs + LITTLE_T_NEWNYM_SOFT_DEBOUNCE_MS,
+                        tor.control.nextNewNymAllowedMs(),
+                    ) - System.currentTimeMillis()
                     if (wait > 0) {
                         Timber.w(
                             "%s NEWNYM soft-debounced — wait %ds",
@@ -2487,7 +2492,10 @@ class TunnelForegroundService : Service() {
         // Audit circuit M3: include the Arti stamp (TPM-owned) so the UI
         // canNewNym cooldown is truthful on the Arti engine too.
         val arti = tor.nextArtiNewNymAllowedMs()
-        return maxOf(onion, little, arti)
+        // Audit circuit M6: include the ops-limiter stamp (Tor-552
+        // failures stamp ops only — see TorControlOperations).
+        val opsNym = tor.control.nextNewNymAllowedMs()
+        return maxOf(onion, little, arti, opsNym)
     }
 
     /**

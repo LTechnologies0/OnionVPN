@@ -211,6 +211,9 @@ class TorControlClient {
     fun signal(name: String): Result<Unit> = ops.signal(name)
     fun signal(signal: TorControlCatalog.Signal): Result<Unit> = ops.signal(signal)
     fun newNym(): Result<Unit> = ops.newNymRateLimited()
+
+    /** Audit circuit M6: ops-limiter stamp exposed for service cooldown/gate. */
+    fun nextNewNymAllowedMs(): Long = ops.nextNewNymAllowedMs()
     fun clearDnsCache(): Result<Unit> = ops.clearDnsCache()
     fun setActive(): Result<Unit> = ops.setActive()
     fun setDormant(): Result<Unit> = ops.setDormant()

@@ -176,6 +176,17 @@ internal object TorControlWire {
     fun isUnrecognizedKeywordError(error: Throwable?): Boolean =
         error?.message?.startsWith("552") == true
 
+    /**
+     * True for a Tor-reached 552 on SIGNAL NEWNYM — Tor's own rate-limit
+     * reply (audit circuit M6). Unlike local failures (limiter gate,
+     * control-down, timeout), a 552 means Tor SAW the command and
+     * consumed its rate window, so the attempt must stamp the limiter.
+     * Transport surfaces the raw reply line as the IOException message,
+     * hence the startsWith check (same shape as above).
+     */
+    fun isNewNymRateLimitedError(error: Throwable?): Boolean =
+        error?.message?.startsWith("552") == true
+
     fun requireCircuitOrStreamId(id: String, label: String = "id"): String {
         val v = id.trim()
         if (!ID_RE.matches(v)) {

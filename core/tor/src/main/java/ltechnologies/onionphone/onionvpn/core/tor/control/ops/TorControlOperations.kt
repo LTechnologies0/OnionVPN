@@ -56,21 +56,47 @@ internal class TorControlOperations(
     }
 
     /**
-     * Rate-limited NEWNYM (control-spec: Tor MAY rate-limit; ~10s → 551 in practice).
+     * Rate-limited NEWNYM (control-spec: Tor MAY rate-limit; ~10s → 552
+     * in practice — audit circuit L1: this comment previously said 551).
      * @return failure with message if called too soon
      */
     fun newNymRateLimited(minIntervalMs: Long = NEWNYM_MIN_INTERVAL_MS): Result<Unit> {
         val now = System.currentTimeMillis()
         val wait = lastNewNymMs + minIntervalMs - now
         if (wait > 0) {
+            // Local limiter rejection: Tor never saw a command — do NOT stamp.
             Timber.d("NEWNYM rate-limited waitMs=%d", wait)
             return Result.failure(
                 IOException("NEWNYM rate-limited — wait ${((wait + 999) / 1000)}s (Tor ~10s)"),
             )
         }
         return newNym().also { result ->
-            if (result.isSuccess) lastNewNymMs = System.currentTimeMillis()
+            // Audit circuit M6: stamp on success AND on a Tor-reached 552
+            // (Tor consumed its window either way). Local failures
+            // (control-down/timeout) must not stamp — they consumed
+            // nothing and would needlessly block a legitimate retry.
+            // Wall clock kept deliberately: the stamp is exposed as an
+            // epoch-ms cooldown compared against System.currentTimeMillis
+            // by the service/UI; converting to nanoTime would break that
+            // comparability for no test-pinned benefit.
+            if (result.isSuccess ||
+                TorControlWire.isNewNymRateLimitedError(result.exceptionOrNull())
+            ) {
+                lastNewNymMs = System.currentTimeMillis()
+            }
         }
+    }
+
+    /**
+     * Audit circuit M6: earliest epoch-ms the NEXT rate-limited NEWNYM may
+     * fire (0 = no window consumed yet). Lets the service fold the ops
+     * stamp into its cooldown/gate via max(serviceStamp, opsStamp) so a
+     * Tor-552 failure (which never stamps the service stamp) still shows
+     * a truthful cooldown.
+     */
+    fun nextNewNymAllowedMs(minIntervalMs: Long = NEWNYM_MIN_INTERVAL_MS): Long {
+        val stamp = lastNewNymMs
+        return if (stamp > 0L) stamp + minIntervalMs else 0L
     }
 
     fun clearDnsCache(): Result<Unit> = signal(TorControlCatalog.Signal.CLEARDNSCACHE)
