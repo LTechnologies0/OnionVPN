@@ -1589,6 +1589,13 @@ fun SettingsScreen(
             checked = local.dnsCryptRequireDnssec,
             onChecked = { commit(local.copy(dnsCryptRequireDnssec = it)) },
         )
+        Text(
+            text = "These filters also apply to named resolvers: selections that don't " +
+                "advertise the required properties are dropped, and if none remain " +
+                "DNSCrypt refuses to start (fail closed) instead of silently using them.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         PrefSwitch(
             label = "Anonymized DNSCrypt (relays)",
             checked = local.dnsCryptAnonymized,

@@ -1,5 +1,6 @@
 package ltechnologies.onionphone.onionvpn.core.dnscrypt.config
 
+import java.util.Base64
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
 import ltechnologies.onionphone.onionvpn.core.model.TunnelPreferences
 import ltechnologies.onionphone.onionvpn.core.model.observability.OpTrace
@@ -123,10 +124,44 @@ object DnsCryptConfigWriter {
             }
         }
         val isAuto = resolvedList.size == 1 && resolvedList[0] == DnsCryptPublicResolvers.AUTO
+        // Audit DNSCrypt #2 (HIGH): upstream only applies require_* when
+        // server_names is empty (proxy.go updateRegisteredServers: named
+        // selections bypass requiredProps entirely, and [static] stamps are
+        // appended unconditionally). So in named mode the switches were
+        // silently dead. Enforce them here instead: drop named resolvers
+        // whose stamps do not advertise every required property, and fail
+        // closed (throw -> start failure, tunnel stays Blocking) when no
+        // selected resolver satisfies the requirements. AUTO mode is
+        // unchanged: server_names stays omitted and upstream enforces
+        // require_* itself.
+        val effectiveList = if (isAuto) {
+            resolvedList
+        } else {
+            val kept = resolvedList.filter { name ->
+                satisfiesRequiredProps(name, preferences)
+            }
+            if (kept.isEmpty()) {
+                throw IllegalArgumentException(
+                    "No DNSCrypt resolvers satisfy require_dnssec=${preferences.dnsCryptRequireDnssec} " +
+                        "require_nolog=${preferences.dnsCryptRequireNoLog} " +
+                        "require_nofilter=${preferences.dnsCryptRequireNoFilter} " +
+                        "for selection [${resolvedList.joinToString(",")}] — refusing to start (fail closed)",
+                )
+            }
+            if (kept.size != resolvedList.size) {
+                val dropped = resolvedList - kept.toSet()
+                Timber.w(
+                    "DNSCrypt: dropped resolvers not matching require_* filters: %s (kept: %s)",
+                    dropped.joinToString(","),
+                    kept.joinToString(","),
+                )
+            }
+            kept
+        }
         val serverNamesBlock = if (isAuto) {
             "# server_names omitted — use every resolver matching require_* filters"
         } else {
-            val quoted = resolvedList.joinToString(", ") { "'$it'" }
+            val quoted = effectiveList.joinToString(", ") { "'$it'" }
             "server_names = [$quoted]"
         }
         val staticBlock = if (isAuto) {
@@ -134,9 +169,9 @@ object DnsCryptConfigWriter {
         } else {
             buildString {
                 appendLine("[static]")
-                for (name in resolvedList) {
+                for (name in effectiveList) {
                     appendLine("  [static.'$name']")
-                    appendLine("    stamp = '${stampFor(name)}'")
+                    appendLine("    stamp = '${stampFor(name, preferences)}'")
                 }
             }.trimEnd()
         }
@@ -276,13 +311,13 @@ ${if (preferences.dnsCryptAnonymized) {
             "DNSCrypt config written listen=:%d socks=:%d servers=%s anonymized=%s bytes=%d",
             listenPort,
             torSocksPort,
-            if (isAuto) "AUTO" else resolvedList.joinToString(","),
+            if (isAuto) "AUTO" else effectiveList.joinToString(","),
             preferences.dnsCryptAnonymized,
             toml.length,
         )
         OpTrace.info(
             "dnscrypt",
-            "config written listen=:$listenPort servers=${if (isAuto) "AUTO" else resolvedList.size}",
+            "config written listen=:$listenPort servers=${if (isAuto) "AUTO" else effectiveList.size}",
         )
         return toml
     }
@@ -294,5 +329,76 @@ ${if (preferences.dnsCryptAnonymized) {
         }
         return DnsCryptPublicResolvers.byName[resolved]?.stamps?.first()
             ?: DnsCryptPublicResolvers.byName.getValue("cloudflare").stamps.first()
+    }
+
+    /**
+     * Stamp for [serverName] preferring one that satisfies the require_*
+     * preferences (audit DNSCrypt #2). Falls back to [stampFor] when no
+     * stamp qualifies (the caller filters such names out beforehand).
+     */
+    internal fun stampFor(serverName: String, preferences: TunnelPreferences): String {
+        val resolved = DnsCryptPublicResolvers.resolveName(serverName)
+        val entry = DnsCryptPublicResolvers.byName[resolved] ?: return stampFor(serverName)
+        return entry.stamps.firstOrNull { stamp ->
+            satisfiesRequiredProps(stampProps(stamp), preferences)
+        } ?: entry.stamps.firstOrNull()
+            ?: stampFor(serverName)
+    }
+
+    // Stamp informal-properties bits (DNSCrypt stamp spec; byte 1..8 of the
+    // decoded stamp are the LE64 props field, byte 0 is the protocol type).
+    internal const val PROP_DNSSEC: Long = 1L
+    internal const val PROP_NO_LOG: Long = 2L
+    internal const val PROP_NO_FILTER: Long = 4L
+
+    /**
+     * Decode the informal-properties bitfield from a resolver stamp
+     * (`sdns://` base64url: proto byte || LE64 props || ...). Returns null
+     * for undecodable stamps and for protocol types without a props field
+     * (relays). Only DNSCrypt (0x01) and DoH (0x02) catalog stamps qualify.
+     */
+    internal fun stampProps(stamp: String): Long? {
+        val body = stamp.trim().removePrefix("sdns://")
+        if (body.isEmpty()) return null
+        val padded = body + "=".repeat((4 - body.length % 4) % 4)
+        val bytes = try {
+            Base64.getUrlDecoder().decode(padded)
+        } catch (error: IllegalArgumentException) {
+            return null
+        }
+        if (bytes.size < 9) return null
+        val proto = bytes[0].toInt() and 0xFF
+        if (proto != 0x01 && proto != 0x02) return null
+        var props = 0L
+        for (i in 0..7) {
+            props = props or ((bytes[1 + i].toLong() and 0xFFL) shl (8 * i))
+        }
+        return props
+    }
+
+    internal fun satisfiesRequiredProps(props: Long?, preferences: TunnelPreferences): Boolean {
+        if (!preferences.dnsCryptRequireDnssec &&
+            !preferences.dnsCryptRequireNoLog &&
+            !preferences.dnsCryptRequireNoFilter
+        ) {
+            return true
+        }
+        if (props == null) return false
+        if (preferences.dnsCryptRequireDnssec && props and PROP_DNSSEC == 0L) return false
+        if (preferences.dnsCryptRequireNoLog && props and PROP_NO_LOG == 0L) return false
+        if (preferences.dnsCryptRequireNoFilter && props and PROP_NO_FILTER == 0L) return false
+        return true
+    }
+
+    /** True when any catalog stamp for [serverName] satisfies the require_* prefs. */
+    internal fun satisfiesRequiredProps(serverName: String, preferences: TunnelPreferences): Boolean {
+        if (!preferences.dnsCryptRequireDnssec &&
+            !preferences.dnsCryptRequireNoLog &&
+            !preferences.dnsCryptRequireNoFilter
+        ) {
+            return true
+        }
+        val entry = DnsCryptPublicResolvers.byName[serverName] ?: return false
+        return entry.stamps.any { stamp -> satisfiesRequiredProps(stampProps(stamp), preferences) }
     }
 }

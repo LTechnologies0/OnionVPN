@@ -1,9 +1,12 @@
 package ltechnologies.onionphone.onionvpn.core.dnscrypt.config
 
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
+import ltechnologies.onionphone.onionvpn.core.model.TunnelPreferences
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 class DnsCryptConfigWriterTest {
@@ -79,6 +82,92 @@ class DnsCryptConfigWriterTest {
         assertTrue(config.contains("server_names = ['cloudflare', 'adguard-dns']"))
         assertTrue(config.contains("[static.'cloudflare']"))
         assertTrue(config.contains("[static.'adguard-dns']"))
+    }
+
+    // Audit DNSCrypt #2 (HIGH): require_* must be enforced for named mode.
+
+    @Test
+    fun stampProps_decodesInformalPropertyBits() {
+        // adguard-dns: DNSSEC+NoLog, filtering (props 3).
+        assertEquals(3L, DnsCryptConfigWriter.stampProps(DnsCryptConfigWriter.stampFor("adguard-dns")))
+        // adguard-dns-unfiltered: DNSSEC+NoLog+NoFilter (props 7).
+        assertEquals(
+            7L,
+            DnsCryptConfigWriter.stampProps(DnsCryptConfigWriter.stampFor("adguard-dns-unfiltered")),
+        )
+        // cloudflare (DoH stamp): props 7.
+        assertEquals(7L, DnsCryptConfigWriter.stampProps(DnsCryptConfigWriter.stampFor("cloudflare")))
+        assertNull(DnsCryptConfigWriter.stampProps("not-a-stamp"))
+        assertNull(DnsCryptConfigWriter.stampProps("sdns://AQ"))
+    }
+
+    @Test
+    fun namedMode_dropsResolversViolatingRequireFilters() {
+        val config = DnsCryptConfigWriter.write(
+            configDirectory = "/tmp",
+            serverName = "adguard-dns,cloudflare",
+            preferences = TunnelPreferences(dnsCryptRequireNoFilter = true),
+        )
+        assertFalse(config.contains("[static.'adguard-dns']"))
+        assertTrue(config.contains("[static.'cloudflare']"))
+        assertTrue(config.contains("server_names = ['cloudflare']"))
+    }
+
+    @Test
+    fun namedMode_filteringResolverKeptWhenNoFilterNotRequired() {
+        val config = DnsCryptConfigWriter.write(
+            configDirectory = "/tmp",
+            serverName = "adguard-dns",
+            preferences = TunnelPreferences(
+                dnsCryptRequireNoLog = true,
+                dnsCryptRequireDnssec = true,
+                dnsCryptRequireNoFilter = false,
+            ),
+        )
+        assertTrue(config.contains("server_names = ['adguard-dns']"))
+        assertTrue(config.contains("[static.'adguard-dns']"))
+    }
+
+    @Test
+    fun namedMode_allViolating_failsClosed() {
+        try {
+            DnsCryptConfigWriter.write(
+                configDirectory = "/tmp",
+                serverName = "adguard-dns",
+                preferences = TunnelPreferences(dnsCryptRequireNoFilter = true),
+            )
+            fail("expected fail-closed refusal when no named resolver satisfies require_*")
+        } catch (error: IllegalArgumentException) {
+            assertTrue(error.message.orEmpty().contains("refusing to start"))
+            assertTrue(error.message.orEmpty().contains("adguard-dns"))
+        }
+    }
+
+    @Test
+    fun namedMode_hardenedPresetSelectionStillStarts() {
+        // Settings "hardened profile": adguard-dns + NoLog/DNSSEC, NoFilter off.
+        val config = DnsCryptConfigWriter.write(
+            configDirectory = "/tmp",
+            serverName = "adguard-dns",
+            preferences = TunnelPreferences(
+                dnsCryptRequireNoLog = true,
+                dnsCryptRequireDnssec = true,
+                dnsCryptRequireNoFilter = false,
+                dnsCryptServerName = "adguard-dns",
+            ),
+        )
+        assertTrue(config.contains("server_names = ['adguard-dns']"))
+    }
+
+    @Test
+    fun autoMode_requireFiltersStillOmitServerNames() {
+        val config = DnsCryptConfigWriter.write(
+            configDirectory = "/tmp",
+            serverName = DnsCryptPublicResolvers.AUTO,
+            preferences = TunnelPreferences(dnsCryptRequireNoFilter = true),
+        )
+        assertFalse(config.contains("server_names ="))
+        assertTrue(config.contains("require_nofilter = true"))
     }
 
     @Test
