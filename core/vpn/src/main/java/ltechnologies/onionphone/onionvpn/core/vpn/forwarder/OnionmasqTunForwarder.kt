@@ -13,6 +13,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -274,6 +275,10 @@ class OnionmasqTunForwarder(
                         // Blocking until closeProxy — Tor VPN pattern.
                         OnionMasq.start(fd, bridges)
                         detachedFd = -1 // native owns fd for the lifetime of runProxy
+                    } catch (error: CancellationException) {
+                        // Audit COR-6: cancellation is intentional teardown
+                        // (stop()), never a fatal exit — rethrow, no onFatal.
+                        throw error
                     } catch (error: Exception) {
                         if (detachedFd >= 0) {
                             runCatching {
@@ -283,12 +288,19 @@ class OnionmasqTunForwarder(
                             proxyOwned.set(false)
                         }
                         Timber.e(error, "OnionMasq exited")
-                        onFatal?.invoke(
-                            TunnelFailure.ForwarderDead(
-                                "onionmasq exited: ${error.message}",
-                                error,
-                            ),
-                        )
+                        // Audit COR-6: an intentional stop() closes the proxy
+                        // and this catch still fires — reporting it fatal would
+                        // clobber a NEW tunnel's flows. Only a live exit counts.
+                        if (running.get()) {
+                            onFatal?.invoke(
+                                TunnelFailure.ForwarderDead(
+                                    "onionmasq exited: ${error.message}",
+                                    error,
+                                ),
+                            )
+                        } else {
+                            Timber.d("OnionMasq exited after intentional stop — onFatal suppressed")
+                        }
                     } finally {
                         running.set(false)
                         // start() has returned (drop_command_sender already ran). Clear ownership

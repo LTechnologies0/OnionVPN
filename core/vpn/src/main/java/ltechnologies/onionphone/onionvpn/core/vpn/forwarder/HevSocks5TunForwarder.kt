@@ -9,7 +9,9 @@ import java.io.File
 import java.io.FileDescriptor
 import java.net.Socket
 import java.security.SecureRandom
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -39,6 +41,8 @@ class HevSocks5TunForwarder(
     private val supervisor = SupervisorJob()
     private val scope = CoroutineScope(supervisor + Dispatchers.IO)
     private val worker = AtomicReference<Job?>(null)
+    /** Audit COR-6: distinguishes live fatal exits from intentional stop(). */
+    private val running = AtomicBoolean(false)
     private var tunDup: ParcelFileDescriptor? = null
     private var dnsMux: TunDnsMux? = null
     private var uidBridge: SocksUidBridge? = null
@@ -81,12 +85,15 @@ class HevSocks5TunForwarder(
         // Bridge before hev so the first SOCKS CONNECT never hits a closed port.
         // Any failure after bridge/socketpair must tear down via stop() to avoid FD leaks.
         try {
+            running.set(true)
             val hevPass = newHevBridgePassword()
             val bridge = SocksUidBridge(
                 context = context,
                 hevBridgePassword = hevPass,
                 protectSocket = protectSocket,
-                onFatal = onFatal,
+                // Audit COR-6: a bridge dying because WE stopped it must not
+                // report fatal against a later tunnel.
+                onFatal = { error -> if (running.get()) onFatal?.invoke(error) },
             )
             bridge.start(torSocks = torSocksPort, dnsCrypt = dnsCryptPort)
             uidBridge = bridge
@@ -110,14 +117,21 @@ class HevSocks5TunForwarder(
                 )
                 try {
                     hev.sockstun.TProxyService.TProxyStartService(configFile.absolutePath, hevEnd.fd)
+                } catch (error: CancellationException) {
+                    // Audit COR-6: intentional teardown, not a fatal exit.
+                    throw error
                 } catch (error: Exception) {
                     Timber.e(error, "hev-socks5-tunnel (mux) exited")
-                    onFatal?.invoke(
-                        TunnelFailure.ForwarderDead(
-                            "hev-socks5-tunnel exited: ${error.message}",
-                            error,
-                        ),
-                    )
+                    if (running.get()) {
+                        onFatal?.invoke(
+                            TunnelFailure.ForwarderDead(
+                                "hev-socks5-tunnel exited: ${error.message}",
+                                error,
+                            ),
+                        )
+                    } else {
+                        Timber.d("hev-socks5-tunnel exited after intentional stop — onFatal suppressed")
+                    }
                 }
             }
             worker.set(job)
@@ -135,7 +149,8 @@ class HevSocks5TunForwarder(
                 synthesizeOnionAutomap = synthesizeOnionAutomap,
                 onFatal = { error ->
                     Timber.e(error, "TunDnsMux died")
-                    onFatal?.invoke(error)
+                    // Audit COR-6: same intentional-stop guard as the workers.
+                    if (running.get()) onFatal?.invoke(error)
                 },
             )
             dnsMux = mux
@@ -157,6 +172,7 @@ class HevSocks5TunForwarder(
 
     override fun stop() {
         OpTrace.debug("hev", "stop")
+        running.set(false)
         dnsMux?.stop()
         dnsMux = null
         try {
