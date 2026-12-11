@@ -270,13 +270,19 @@ class DnsCryptProcessManager(
             if (ports == null || !isRunning()) {
                 return@withLock Result.success(Unit)
             }
-            val now = System.currentTimeMillis()
-            val prev = lastClearCacheMs.get()
-            if (now - prev < CLEAR_CACHE_COOLDOWN_MS) {
+            // Audit DNSCrypt #12: the cooldown timestamp is recorded only
+            // AFTER a successful restart (below). Previously the CAS-up-front
+            // burned the cooldown on failure too, so a failed clear silently
+            // suppressed the retry/upstream recovery for 5s while reporting
+            // success on the next chained call. A skip=success now honestly
+            // means "a restart succeeded within the cooldown window".
+            if (shouldSkipClearForCooldown(
+                    nowMs = System.currentTimeMillis(),
+                    lastClearMs = lastClearCacheMs.get(),
+                    cooldownMs = CLEAR_CACHE_COOLDOWN_MS,
+                )
+            ) {
                 Timber.d("DNSCrypt clearQueryCache skipped — cooldown")
-                return@withLock Result.success(Unit)
-            }
-            if (!lastClearCacheMs.compareAndSet(prev, now)) {
                 return@withLock Result.success(Unit)
             }
             Timber.i("DNSCrypt clearQueryCache — soft restart (flush in-memory DNS cache)")
@@ -288,6 +294,7 @@ class DnsCryptProcessManager(
                 socksUserOverride = lastSocksUser,
             )
             if (first.isSuccess) {
+                lastClearCacheMs.set(System.currentTimeMillis())
                 return@withLock first
             }
             // Audit DNSCrypt #4: retry once with the last-known-good state
@@ -300,13 +307,17 @@ class DnsCryptProcessManager(
                 first.exceptionOrNull(),
                 "DNSCrypt clearQueryCache restart failed — retrying last-known-good config",
             )
-            startLocked(
+            val retry = startLocked(
                 good!!.serverName,
                 ports,
                 good.preferences,
                 socksPortOverride = good.socksOverride,
                 socksUserOverride = good.socksUser,
             )
+            if (retry.isSuccess) {
+                lastClearCacheMs.set(System.currentTimeMillis())
+            }
+            retry
         }
     }
 
@@ -591,7 +602,11 @@ class DnsCryptProcessManager(
         internal fun shouldRetryWithLastGood(firstFailed: Boolean, lastGood: LifecycleState?): Boolean =
             firstFailed && lastGood != null
         /** Avoid thrashing on Wi‑Fi blips that chain CLEARDNSCACHE + soft recovery. */
-        private const val CLEAR_CACHE_COOLDOWN_MS = 5_000L
+        internal const val CLEAR_CACHE_COOLDOWN_MS = 5_000L
+
+        /** True while [nowMs] is within [cooldownMs] of the last successful clear (audit DNSCrypt #12). */
+        internal fun shouldSkipClearForCooldown(nowMs: Long, lastClearMs: Long, cooldownMs: Long): Boolean =
+            nowMs - lastClearMs < cooldownMs
 
         /** Bounded process-stop waits (audit DNSCrypt #6). */
         private const val PROCESS_STOP_WAIT_MS = 2_000L

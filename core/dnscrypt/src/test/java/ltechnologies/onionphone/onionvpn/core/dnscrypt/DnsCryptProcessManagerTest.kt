@@ -126,6 +126,20 @@ class DnsCryptProcessManagerTest {
         assertFalse(DnsCryptProcessManager.shouldSeedSourceCache(destExists = true, destLength = 123L))
     }
 
+    // Audit DNSCrypt #12: cooldown gates on last SUCCESS, not last attempt.
+
+    @Test
+    fun shouldSkipClearForCooldown_windowSemantics() {
+        val cd = DnsCryptProcessManager.CLEAR_CACHE_COOLDOWN_MS
+        // Never cleared (0) -> never cooling down at realistic epoch times.
+        assertFalse(DnsCryptProcessManager.shouldSkipClearForCooldown(1_000_000L, 0L, cd))
+        // Inside the window after a success -> skip.
+        assertTrue(DnsCryptProcessManager.shouldSkipClearForCooldown(1_000L + cd - 1, 1_000L, cd))
+        // At/after the boundary -> clear again.
+        assertFalse(DnsCryptProcessManager.shouldSkipClearForCooldown(1_000L + cd, 1_000L, cd))
+        assertFalse(DnsCryptProcessManager.shouldSkipClearForCooldown(1_000L + cd + 1, 1_000L, cd))
+    }
+
     @Test
     fun shouldRetryWithLastGood_onlyWhenFailedAndLastGoodExists() {
         assertTrue(DnsCryptProcessManager.shouldRetryWithLastGood(true, state("cs-de")))
