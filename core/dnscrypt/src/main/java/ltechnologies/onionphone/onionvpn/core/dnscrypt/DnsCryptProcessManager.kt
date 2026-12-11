@@ -38,6 +38,7 @@ import timber.log.Timber
 class DnsCryptProcessManager(
     private val context: Context,
 ) {
+    @Volatile
     private var process: Process? = null
     private var logThread: Thread? = null
     private val listenerReady = AtomicBoolean(false)
@@ -76,46 +77,74 @@ class DnsCryptProcessManager(
         socksUserOverride: String? = null,
     ): Result<Unit> = withContext(Dispatchers.IO) {
         lifecycleMutex.withLock {
-            OpTrace.stepSuspending("dnscrypt", "start", ProcessLogLevel.INFO) {
-                this@DnsCryptProcessManager.preferences = preferences
-                lastPorts = ports
-                lastSocksOverride = socksPortOverride
-                // Always persist the IsolationToken actually written (epoch-aware fallback).
-                val socksUser = socksUserOverride ?: TunnelEndpoints.dnsCryptSocksUser()
-                lastSocksUser = socksUser
-                lastServerName = serverName.ifBlank { preferences.dnsCryptServerName }
-                OpTrace.debug("dnscrypt", "stop_prior")
-                stopInternal()
-                killOrphanedProcesses()
-                // Re-bind after stopInternal() which clears listenPort — otherwise
-                // waitForLiveServer hits `listenPort ?: return` and skips upstream gate.
-                listenPort = ports.dnsCryptListenPort
-                listenerReady.set(false)
-                serverReady.set(false)
-                try {
-                    OpTrace.step("dnscrypt", "ensure_binary") { ensureExecutable(binaryFile) }
-                    OpTrace.step("dnscrypt", "write_config") {
-                        writeConfig(lastServerName, ports, socksPortOverride, socksUser)
-                    }
-                    OpTrace.step("dnscrypt", "spawn") { spawnProcess() }
-                    OpTrace.stepSuspending("dnscrypt", "wait_listener") {
-                        waitForListener(ports.dnsCryptListenPort)
-                    }
-                    OpTrace.stepSuspending("dnscrypt", "wait_server") {
-                        waitForLiveServer(ports.dnsCryptListenPort)
-                    }
-                    OpTrace.info("dnscrypt", "listening on ${ports.dnsCryptListenPort}")
-                    Timber.i("DNSCrypt listening on ${ports.dnsCryptListenPort}")
-                    Result.success(Unit)
-                } catch (error: CancellationException) {
-                    stopInternal()
-                    throw error
-                } catch (error: Exception) {
-                    OpTrace.error("dnscrypt", "failed to start", error)
-                    Timber.e(error, "DNSCrypt failed to start")
-                    stopInternal()
-                    Result.failure(TunnelFailure.fromThrowable(error, context = "dnscrypt.start"))
+            startLocked(serverName, ports, preferences, socksPortOverride, socksUserOverride)
+        }
+    }
+
+    /**
+     * Start body; caller MUST hold [lifecycleMutex] (audit HIGH #1). All
+     * last* state is (re)read and persisted here at execution time, so a
+     * queued apply/clear restart can neither rewind the SOCKS token epoch
+     * nor resurrect DNSCrypt after stop().
+     */
+    private suspend fun startLocked(
+        serverName: String,
+        ports: TunnelRuntimePorts,
+        preferences: TunnelPreferences,
+        socksPortOverride: Int?,
+        socksUserOverride: String?,
+    ): Result<Unit> {
+        // Always persist the IsolationToken actually written (epoch-aware fallback).
+        val socksUser = socksUserOverride ?: TunnelEndpoints.dnsCryptSocksUser()
+        // Monotonic epoch guard: never rewind to an older NEWNYM epoch than
+        // the one currently persisted (a stale captured override would
+        // silently put DNSCrypt back on the pre-NEWNYM circuit).
+        if (isTokenRegression(socksUser, lastSocksUser)) {
+            return Result.failure(
+                TunnelFailure.DnsCrypt(
+                    "start",
+                    "refusing stale DNSCrypt SOCKS token epoch " +
+                        "${socksEpochOf(socksUser)} < ${socksEpochOf(lastSocksUser)}",
+                ),
+            )
+        }
+        return OpTrace.stepSuspending("dnscrypt", "start", ProcessLogLevel.INFO) {
+            this@DnsCryptProcessManager.preferences = preferences
+            lastPorts = ports
+            lastSocksOverride = socksPortOverride
+            lastSocksUser = socksUser
+            lastServerName = serverName.ifBlank { preferences.dnsCryptServerName }
+            OpTrace.debug("dnscrypt", "stop_prior")
+            stopInternal()
+            killOrphanedProcesses()
+            // Re-bind after stopInternal() which clears listenPort — otherwise
+            // waitForLiveServer hits `listenPort ?: return` and skips upstream gate.
+            listenPort = ports.dnsCryptListenPort
+            listenerReady.set(false)
+            serverReady.set(false)
+            try {
+                OpTrace.step("dnscrypt", "ensure_binary") { ensureExecutable(binaryFile) }
+                OpTrace.step("dnscrypt", "write_config") {
+                    writeConfig(lastServerName, ports, socksPortOverride, socksUser)
                 }
+                OpTrace.step("dnscrypt", "spawn") { spawnProcess() }
+                OpTrace.stepSuspending("dnscrypt", "wait_listener") {
+                    waitForListener(ports.dnsCryptListenPort)
+                }
+                OpTrace.stepSuspending("dnscrypt", "wait_server") {
+                    waitForLiveServer(ports.dnsCryptListenPort)
+                }
+                OpTrace.info("dnscrypt", "listening on ${ports.dnsCryptListenPort}")
+                Timber.i("DNSCrypt listening on ${ports.dnsCryptListenPort}")
+                Result.success(Unit)
+            } catch (error: CancellationException) {
+                stopInternal()
+                throw error
+            } catch (error: Exception) {
+                OpTrace.error("dnscrypt", "failed to start", error)
+                Timber.e(error, "DNSCrypt failed to start")
+                stopInternal()
+                Result.failure(TunnelFailure.fromThrowable(error, context = "dnscrypt.start"))
             }
         }
     }
@@ -137,17 +166,23 @@ class DnsCryptProcessManager(
     suspend fun applyPreferences(
         serverName: String,
         preferences: TunnelPreferences,
-    ): Result<Unit> {
-        val ports = lastPorts ?: return Result.failure(
-            TunnelFailure.DnsCrypt("reconfigure", "DNSCrypt has no runtime ports"),
-        )
-        return start(
-            serverName,
-            ports,
-            preferences,
-            socksPortOverride = lastSocksOverride,
-            socksUserOverride = lastSocksUser,
-        )
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        // Audit HIGH #1: capture last* inside the mutex at execution time —
+        // capturing at call time let a queued restart rewind the SOCKS
+        // token (pre-NEWNYM) or resurrect DNSCrypt after stop() cleared
+        // lastPorts.
+        lifecycleMutex.withLock {
+            val ports = lastPorts ?: return@withLock Result.failure(
+                TunnelFailure.DnsCrypt("reconfigure", "DNSCrypt has no runtime ports"),
+            )
+            startLocked(
+                serverName,
+                ports,
+                preferences,
+                socksPortOverride = lastSocksOverride,
+                socksUserOverride = lastSocksUser,
+            )
+        }
     }
 
     /**
@@ -158,27 +193,32 @@ class DnsCryptProcessManager(
      * across circuit identity changes (deanonymization via sticky DNS).
      */
     suspend fun clearQueryCache(): Result<Unit> = withContext(Dispatchers.IO) {
-        val ports = lastPorts
-        if (ports == null || !isRunning()) {
-            return@withContext Result.success(Unit)
+        // Audit HIGH #1: capture last* inside the mutex at execution time
+        // (see applyPreferences) — also re-checks running state under the
+        // lock so a queued clear cannot resurrect DNSCrypt after stop().
+        lifecycleMutex.withLock {
+            val ports = lastPorts
+            if (ports == null || !isRunning()) {
+                return@withLock Result.success(Unit)
+            }
+            val now = System.currentTimeMillis()
+            val prev = lastClearCacheMs.get()
+            if (now - prev < CLEAR_CACHE_COOLDOWN_MS) {
+                Timber.d("DNSCrypt clearQueryCache skipped — cooldown")
+                return@withLock Result.success(Unit)
+            }
+            if (!lastClearCacheMs.compareAndSet(prev, now)) {
+                return@withLock Result.success(Unit)
+            }
+            Timber.i("DNSCrypt clearQueryCache — soft restart (flush in-memory DNS cache)")
+            startLocked(
+                lastServerName,
+                ports,
+                preferences,
+                socksPortOverride = lastSocksOverride,
+                socksUserOverride = lastSocksUser,
+            )
         }
-        val now = System.currentTimeMillis()
-        val prev = lastClearCacheMs.get()
-        if (now - prev < CLEAR_CACHE_COOLDOWN_MS) {
-            Timber.d("DNSCrypt clearQueryCache skipped — cooldown")
-            return@withContext Result.success(Unit)
-        }
-        if (!lastClearCacheMs.compareAndSet(prev, now)) {
-            return@withContext Result.success(Unit)
-        }
-        Timber.i("DNSCrypt clearQueryCache — soft restart (flush in-memory DNS cache)")
-        start(
-            lastServerName,
-            ports,
-            preferences,
-            socksPortOverride = lastSocksOverride,
-            socksUserOverride = lastSocksUser,
-        )
     }
 
     private fun spawnProcess() {
@@ -359,6 +399,21 @@ class DnsCryptProcessManager(
         const val LOG_TAG = "dnscrypt"
         /** Avoid thrashing on Wi‑Fi blips that chain CLEARDNSCACHE + soft recovery. */
         private const val CLEAR_CACHE_COOLDOWN_MS = 5_000L
+
+        /** NEWNYM epoch encoded in a DNSCrypt SOCKS username ("dnscrypt" -> 0, "dnscrypt-n12" -> 12). */
+        internal fun socksEpochOf(user: String?): Int {
+            if (user == null || user == TunnelEndpoints.SOCKS_DNSCRYPT_USER) return 0
+            return user.removePrefix("dnscrypt-n").toIntOrNull() ?: 0
+        }
+
+        /**
+         * True when [candidate] would rewind the persisted token epoch
+         * (audit HIGH #1). No current token -> never a regression.
+         */
+        internal fun isTokenRegression(candidate: String?, current: String?): Boolean {
+            if (current == null) return false
+            return socksEpochOf(candidate) < socksEpochOf(current)
+        }
     }
 
     private fun stopInternal() {
