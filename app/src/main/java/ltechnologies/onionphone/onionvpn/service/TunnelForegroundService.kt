@@ -1236,9 +1236,17 @@ class TunnelForegroundService : Service() {
         acquireTunnelWakeLock(BOOTSTRAP_WAKELOCK_TIMEOUT_MS)
         // DataStore is source of truth for prefs not carried on ACTION_START (OpenVPN,
         // firewall, app lock, …). Intent extras are a stale subset from TunnelOrchestrator.
-        preferences = runCatching {
+        // Audit COR-1: runCatching around a suspending DataStore read folds
+        // CancellationException into the stale-prefs fallback and lets a
+        // cancelled start continue. Rethrow cancellation; only genuine
+        // read failures fall back to the in-memory prefs.
+        preferences = try {
             preferencesStore.preferences.first()
-        }.getOrDefault(preferences)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            preferences
+        }
         preferences = applyDebugBridgeOverride(preferences)
         preferences = applyDebugEngineOverride(preferences)
         if (preferences.openVpnOverTorEnabled && !preferences.firewallEnabled) {

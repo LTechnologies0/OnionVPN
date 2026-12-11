@@ -325,6 +325,10 @@ class TorProcessManager(
                     "frac=${arti.bootstrapFractionOrNull()} readyTraffic=${arti.readyForTrafficNative()}",
             )
             Result.success(Unit)
+        } catch (error: CancellationException) {
+            // Audit COR-1: cancellation must propagate — a cancelled caller
+            // (STOP/revoke) owns teardown, so do NOT run stopInternal here.
+            throw error
         } catch (error: Exception) {
             OpTrace.error("tor", "Arti failed to start", error)
             Timber.e(error, "Arti failed to start")
@@ -381,6 +385,9 @@ class TorProcessManager(
                     "circuits=${control.status.value.builtCircuits}",
             )
             Result.success(Unit)
+        } catch (error: CancellationException) {
+            // Audit COR-1: see Arti branch — rethrow, no stopInternal rollback.
+            throw error
         } catch (error: Exception) {
             OpTrace.error("tor", "Tor failed to start", error)
             Timber.e(error, "Tor failed to start")
@@ -733,6 +740,8 @@ class TorProcessManager(
                         Result.success(Unit)
                     },
                     onFailure = { e ->
+                        // Audit COR-1: mirror circuit M1 — never fold cancellation.
+                        if (e is CancellationException) throw e
                         Timber.w(e, "Arti hard recovery failed")
                         Result.failure(e)
                     },
@@ -906,6 +915,8 @@ class TorProcessManager(
                     Result.success(Unit)
                 },
                 onFailure = { e ->
+                    // Audit COR-1: mirror circuit M1 — never fold cancellation.
+                    if (e is CancellationException) throw e
                     Timber.w(e, "Arti bridges restart failed")
                     Result.failure(e)
                 },
