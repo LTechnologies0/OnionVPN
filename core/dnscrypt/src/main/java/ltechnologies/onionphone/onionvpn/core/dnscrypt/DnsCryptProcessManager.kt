@@ -331,31 +331,70 @@ class DnsCryptProcessManager(
 
     private fun startLogPump(proc: Process) {
         logThread = Thread {
+            val reader = proc.inputStream.bufferedReader()
             try {
-                proc.inputStream.bufferedReader().useLines { lines ->
-                    lines.forEach { line ->
-                        Timber.tag(LOG_TAG).d(line)
-                        onLogLine?.invoke(line)
+                while (!Thread.currentThread().isInterrupted) {
+                    val line = try {
+                        readLineBounded(reader, MAX_LOG_LINE_CHARS)
+                    } catch (e: java.io.IOException) {
+                        // Oversized line (audit DNSCrypt #5, torrc #8 shape):
+                        // drain to end-of-line and keep pumping — a dead pump
+                        // fills dnscrypt-proxy's stderr pipe and stalls it.
+                        if (!skipLogLineRemainder(reader)) break
+                        continue
+                    }
+                    if (line == null) break
+                    // Hints FIRST (audit DNSCrypt #5): readiness must be set
+                    // even if a logging sink throws. Per-sink isolation: a
+                    // throwing Timber tree or onLogLine sink never kills
+                    // draining or hint processing.
+                    runCatching {
                         val (listener, server) = DnsCryptReadiness.hintsFromLogLine(line)
                         if (listener) listenerReady.set(true)
                         if (server) serverReady.set(true)
                     }
+                    runCatching { Timber.tag(LOG_TAG).d(line) }
+                    runCatching { onLogLine?.invoke(line) }
                 }
             } catch (error: Exception) {
                 // destroyForcibly() closes the pipe while the process may still look alive.
+                // Captured `proc`, not the mutable field (audit DNSCrypt #5):
+                // after a respawn the field points at the NEW process and an
+                // old pump's death would be misclassified.
                 val intentional =
                     error is java.io.InterruptedIOException ||
                         error.message?.contains("interrupted by close", ignoreCase = true) == true ||
-                        process?.isAlive != true
+                        !proc.isAlive
                 if (!intentional) {
                     Timber.w(error, "DNSCrypt log reader stopped unexpectedly")
                 }
+            } finally {
+                runCatching { reader.close() }
             }
         }.apply {
             name = "dnscrypt-log"
             isDaemon = true
             start()
         }
+    }
+
+    /**
+     * Drain the remainder of an oversized line after a bounded-read
+     * overflow (bounded total skip). Returns false at EOF/stream error.
+     */
+    private fun skipLogLineRemainder(reader: java.io.Reader): Boolean {
+        var skipped = 0
+        while (skipped < MAX_LOG_LINE_SKIP_CHARS) {
+            val c = try {
+                reader.read()
+            } catch (e: java.io.IOException) {
+                return false
+            }
+            if (c < 0) return false
+            skipped++
+            if (c == '\n'.code) return true
+        }
+        return true
     }
 
     private suspend fun waitForLiveServer(
@@ -495,6 +534,36 @@ class DnsCryptProcessManager(
 
     companion object {
         const val LOG_TAG = "dnscrypt"
+
+        /** Log-pump line cap (audit DNSCrypt #5; mirrors torrc #8's 8KiB). Module-local: core:dnscrypt must not depend on core:tor's transport reader. */
+        internal const val MAX_LOG_LINE_CHARS = 8_192
+        internal const val MAX_LOG_LINE_SKIP_CHARS = 4 * 1024 * 1024
+
+        /**
+         * `readLine()` parity (CRLF stripped, partial final line at EOF
+         * returned, null only at clean EOF) but throws [java.io.IOException]
+         * past [maxChars] so a newline-free spewing process cannot grow
+         * memory without bound (audit DNSCrypt #5).
+         */
+        internal fun readLineBounded(source: java.io.Reader, maxChars: Int): String? {
+            val sb = StringBuilder(minOf(maxChars, 8_192))
+            while (true) {
+                val c = source.read()
+                if (c < 0) {
+                    if (sb.isEmpty()) return null
+                    break
+                }
+                if (c == '\n'.code) break
+                sb.append(c.toChar())
+                if (sb.length > maxChars) {
+                    throw java.io.IOException("dnscrypt log line exceeded $maxChars chars")
+                }
+            }
+            if (sb.isNotEmpty() && sb[sb.lastIndex] == '\r') {
+                sb.setLength(sb.lastIndex)
+            }
+            return sb.toString()
+        }
 
         /** State to restore after a failed start: last good if any, else the pre-attempt state. */
         internal fun stateToRestoreAfterFailure(

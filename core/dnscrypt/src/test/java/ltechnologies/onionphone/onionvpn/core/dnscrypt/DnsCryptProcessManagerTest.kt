@@ -1,5 +1,7 @@
 package ltechnologies.onionphone.onionvpn.core.dnscrypt
 
+import java.io.IOException
+import java.io.StringReader
 import ltechnologies.onionphone.onionvpn.core.model.TunnelPreferences
 import ltechnologies.onionphone.onionvpn.core.model.TunnelRuntimePorts
 import org.junit.Assert.assertEquals
@@ -70,6 +72,36 @@ class DnsCryptProcessManagerTest {
             preAttempt,
             DnsCryptProcessManager.stateToRestoreAfterFailure(preAttempt, null),
         )
+    }
+
+    // Audit DNSCrypt #5: bounded log-line reader parity + cap.
+
+    @Test
+    fun readLineBounded_parityWithReadLine() {
+        assertEquals("abc", DnsCryptProcessManager.readLineBounded(StringReader("abc\ndef"), 100))
+        assertEquals("abc", DnsCryptProcessManager.readLineBounded(StringReader("abc\r\n"), 100))
+        assertEquals("abc", DnsCryptProcessManager.readLineBounded(StringReader("abc"), 100))
+        assertEquals("", DnsCryptProcessManager.readLineBounded(StringReader("\n"), 100))
+        assertEquals(null, DnsCryptProcessManager.readLineBounded(StringReader(""), 100))
+        // sequential reads advance past the terminator
+        val reader = StringReader("one\ntwo\n")
+        assertEquals("one", DnsCryptProcessManager.readLineBounded(reader, 100))
+        assertEquals("two", DnsCryptProcessManager.readLineBounded(reader, 100))
+        assertEquals(null, DnsCryptProcessManager.readLineBounded(reader, 100))
+    }
+
+    @Test
+    fun readLineBounded_enforcesCap() {
+        assertEquals(
+            "abcd",
+            DnsCryptProcessManager.readLineBounded(StringReader("abcd\n"), 4),
+        )
+        try {
+            DnsCryptProcessManager.readLineBounded(StringReader("abcde\n"), 4)
+            org.junit.Assert.fail("expected IOException past cap")
+        } catch (error: IOException) {
+            assertTrue(error.message.orEmpty().contains("exceeded"))
+        }
     }
 
     @Test
