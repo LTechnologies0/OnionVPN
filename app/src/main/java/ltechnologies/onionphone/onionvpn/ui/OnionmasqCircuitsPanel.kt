@@ -16,6 +16,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import ltechnologies.onionphone.onionvpn.core.vpn.OnionVpnService
+import ltechnologies.onionphone.onionvpn.core.vpn.onionmasq.OnionmasqAppCircuitDebouncer
 import ltechnologies.onionphone.onionvpn.core.vpn.onionmasq.OnionmasqNativeGate
 import ltechnologies.onionphone.onionvpn.firewall.AppUidResolver
 import ltechnologies.onionphone.onionvpn.service.TunnelForegroundService
@@ -26,7 +27,6 @@ import ltechnologies.onionphone.onionvpn.ui.components.MetricChip
 import ltechnologies.onionphone.onionvpn.ui.components.formatByteCount
 import ltechnologies.onionphone.onionvpn.ui.components.formatCountryHopPath
 import org.torproject.onionmasq.OnionMasq
-import org.torproject.onionmasq.errors.ProxyStoppedException
 import timber.log.Timber
 
 /**
@@ -123,11 +123,18 @@ fun OnionmasqCircuitsScreen(
                         Timber.w("refreshCircuitsForApp skipped — not running")
                         return@AppCircuitCard
                     }
-                    try {
+                    // Audit circuit L2: native call runs on IO, per-UID
+                    // debounced (~10.5s). Country codes are cleared only
+                    // when the debounced dispatch actually invoked the
+                    // native refresh (inside the callback, after it
+                    // returns) — a debounced click is a silent no-op and
+                    // must not blank the displayed hops.
+                    val dispatched = OnionmasqAppCircuitDebouncer.tryDispatch(row.uid) {
                         OnionMasq.refreshCircuitsForApp(row.uid.toLong())
                         OnionVpnService.circuitRepository.removeCountryCodes(row.uid)
-                    } catch (e: ProxyStoppedException) {
-                        Timber.w(e, "refreshCircuitsForApp")
+                    }
+                    if (!dispatched) {
+                        Timber.w("refreshCircuitsForApp debounced — uid=%d", row.uid)
                     }
                 },
             )

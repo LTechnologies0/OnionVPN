@@ -27,6 +27,7 @@ import ltechnologies.onionphone.onionvpn.core.model.stability.ProcessLogLevel
 import ltechnologies.onionphone.onionvpn.core.vpn.OnionVpnService
 import ltechnologies.onionphone.onionvpn.core.vpn.profile.AdbVpnBypass
 import ltechnologies.onionphone.onionvpn.core.vpn.profile.TunForwarder
+import ltechnologies.onionphone.onionvpn.core.vpn.onionmasq.OnionmasqAppCircuitDebouncer
 import ltechnologies.onionphone.onionvpn.core.vpn.onionmasq.OnionmasqNativeGate
 import ltechnologies.onionphone.onionvpn.core.vpn.onionmasq.TorNativeAppUids
 import org.torproject.onionmasq.ConnectivityHandler
@@ -420,12 +421,20 @@ class OnionmasqTunForwarder(
                             val uid = intent.getIntExtra(Intent.EXTRA_UID, -1)
                             if (uid >= 0) {
                                 OnionVpnService.circuitRepository.dropApp(uid)
-                                runCatching {
-                                    if (OnionMasq.isInitialized() && OnionMasq.isRunning()) {
-                                        OnionMasq.refreshCircuitsForApp(uid.toLong())
+                                // Audit circuit L2: never call the native
+                                // refresh on the receiver (main) thread —
+                                // IO-dispatched + per-UID debounced.
+                                if (OnionMasq.isInitialized() && OnionMasq.isRunning()) {
+                                    val dispatched =
+                                        OnionmasqAppCircuitDebouncer.tryDispatch(uid) {
+                                            OnionMasq.refreshCircuitsForApp(uid.toLong())
+                                        }
+                                    if (!dispatched) {
+                                        Timber.d(
+                                            "onionmasq refreshCircuitsForApp debounced — uid=%d",
+                                            uid,
+                                        )
                                     }
-                                }.onFailure {
-                                    Timber.w(it, "onionmasq refreshCircuitsForApp on package remove")
                                 }
                             }
                         }
