@@ -577,6 +577,10 @@ class DnsCryptProcessManager(
         /** Avoid thrashing on Wi‑Fi blips that chain CLEARDNSCACHE + soft recovery. */
         private const val CLEAR_CACHE_COOLDOWN_MS = 5_000L
 
+        /** Bounded process-stop waits (audit DNSCrypt #6). */
+        private const val PROCESS_STOP_WAIT_MS = 2_000L
+        private const val LOG_PUMP_JOIN_MS = 2_000L
+
         /** NEWNYM epoch encoded in a DNSCrypt SOCKS username ("dnscrypt" -> 0, "dnscrypt-n12" -> 12). */
         internal fun socksEpochOf(user: String?): Int {
             if (user == null || user == TunnelEndpoints.SOCKS_DNSCRYPT_USER) return 0
@@ -594,13 +598,50 @@ class DnsCryptProcessManager(
     }
 
     private fun stopInternal() {
-        process?.destroyForcibly()
-        runCatching { process?.waitFor() }
+        // Audit DNSCrypt #6: capture handles first (never lose the process
+        // handle to an interrupt), reset readiness, then destroy -> timed
+        // wait -> destroyForcibly -> timed wait. The old code called
+        // unbounded waitFor() while holding lifecycleMutex: a process that
+        // ignored destroyForcibly wedged every later lifecycle call, and
+        // an InterruptedException silently dropped the handle of a
+        // possibly-live process.
+        val proc = process
         process = null
-        logThread?.interrupt()
+        val pump = logThread
         logThread = null
+        listenerReady.set(false)
+        serverReady.set(false)
         listenPort = null
+        if (proc != null) {
+            runCatching { proc.destroy() }
+            if (!waitForProcessExit(proc, PROCESS_STOP_WAIT_MS)) {
+                runCatching { proc.destroyForcibly() }
+                if (!waitForProcessExit(proc, PROCESS_STOP_WAIT_MS)) {
+                    Timber.w("dnscrypt-proxy did not exit after destroyForcibly — releasing handle")
+                }
+            }
+        }
+        // Join the pump (bounded): process death closes the pipe so a
+        // blocked reader sees EOF and exits; interrupt alone never
+        // unblocks a pipe read, and an unjoined pump from a previous
+        // spawn could race the next process's readiness flags.
+        pump?.interrupt()
+        if (pump != null) {
+            runCatching { pump.join(LOG_PUMP_JOIN_MS) }
+            if (pump.isAlive) {
+                Timber.w("dnscrypt log pump still alive after join window — left as daemon")
+            }
+        }
         MemoryHygiene.afterHeavyWork("dnscrypt_stop")
+    }
+
+    private fun waitForProcessExit(proc: Process, timeoutMs: Long): Boolean {
+        return try {
+            proc.waitFor(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (error: InterruptedException) {
+            Thread.currentThread().interrupt()
+            !proc.isAlive
+        }
     }
 
     private fun killOrphanedProcesses() {
