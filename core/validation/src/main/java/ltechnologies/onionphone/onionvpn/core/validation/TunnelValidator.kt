@@ -41,7 +41,14 @@ object TunnelValidator {
         dnsResolverMode: DnsResolverMode = DnsResolverMode.DNSCRYPT_MUX,
         includeExitIp: Boolean = true,
         torEngine: TorEngine = TorEngine.LITTLE_T,
-    ): List<ValidationCheck> = withContext(Dispatchers.Default) {
+    ): List<ValidationCheck> = withContext(Dispatchers.IO) {
+        // Audit COR-8: was Default. The leaf validators self-dispatch IO for
+        // their blocking socket probes, but validateAll's own body does
+        // blocking work too — config readText() in validateRuntimeConfigs
+        // and Thread.sleep retries in validateUidForwarderWiring — which
+        // parked Default threads (shared with CPU work app-wide). Nothing
+        // here is CPU-bound (config texts are KB-scale string checks), so
+        // the whole orchestration belongs on IO.
         OpTrace.stepSuspending("validate", "validateAll", ProcessLogLevel.DEBUG) {
             val hevConfigFile = File(context.applicationContext.filesDir, "hev-socks5-tunnel.yaml")
             buildList {
@@ -62,7 +69,10 @@ object TunnelValidator {
                     // false-Failed on cold circuits. In parallel the wall
                     // time is max(checks), so each gets the full Tor
                     // SocksTimeout budget inside the same outer envelope.
-                    val torPathDeferred = async {
+                    // Audit COR-8: explicit IO (leaf also self-dispatches IO —
+                    // belt and braces so a future leaf refactor can't silently
+                    // park blocking probes on Default).
+                    val torPathDeferred = async(Dispatchers.IO) {
                         TorPathValidator.validate(
                             socksPort = runtimePorts.torProbeSocksPort,
                             dnsPort = runtimePorts.torDnsPort,
@@ -72,7 +82,7 @@ object TunnelValidator {
                         )
                     }
                     val exitIpDeferred = if (includeExitIp) {
-                        async {
+                        async(Dispatchers.IO) {
                             ExitIpValidator.validate(
                                 context = context.applicationContext,
                                 socksPort = runtimePorts.torProbeSocksPort,
