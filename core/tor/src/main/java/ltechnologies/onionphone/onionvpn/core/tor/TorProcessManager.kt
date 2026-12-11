@@ -9,6 +9,7 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -441,7 +442,15 @@ class TorProcessManager(
         return null
     }
 
-    private var lastArtiNewNymMs: Long = 0L
+    // Audit circuit M3: AtomicLong — read by the service cooldown/UI path
+    // off the downtime mutex; stamp is set at attempt start under the mutex.
+    private val lastArtiNewNymMs = AtomicLong(0L)
+
+    /** Audit circuit M3: earliest time an Arti new-identity may fire again (0 = never). */
+    fun nextArtiNewNymAllowedMs(): Long {
+        val stamp = lastArtiNewNymMs.get()
+        return if (stamp > 0L) stamp + ARTI_NEWNYM_MIN_INTERVAL_MS else 0L
+    }
 
     /**
      * New identity: C Tor SIGNAL NEWNYM; Arti full runtime restart (rate-limited ~10s).
@@ -453,15 +462,21 @@ class TorProcessManager(
                 if (!arti.isRunning()) {
                     return@withContext Result.failure(IOException("Arti not running"))
                 }
-                val now = System.currentTimeMillis()
-                val wait = lastArtiNewNymMs + ARTI_NEWNYM_MIN_INTERVAL_MS - now
-                if (wait > 0) {
-                    return@withContext Result.failure(
-                        IOException("NEWNYM rate-limited — wait ${((wait + 999) / 1000)}s"),
-                    )
-                }
+                // Audit circuit M3: gate + stamp inside the downtime mutex
+                // (the old check-before-lock raced concurrent callers, and
+                // the stamp-after-completion let a failed/expensive restart
+                // be retried immediately). Stamp at attempt start: Tor/Arti
+                // consumed the attempt even if the restart then fails.
                 runCatching {
                     withTorDowntime {
+                        val now = System.currentTimeMillis()
+                        val wait = lastArtiNewNymMs.get() + ARTI_NEWNYM_MIN_INTERVAL_MS - now
+                        if (wait > 0) {
+                            throw IOException(
+                                "NEWNYM rate-limited — wait ${((wait + 999) / 1000)}s",
+                            )
+                        }
+                        lastArtiNewNymMs.set(now)
                         arti.restartForNewIdentity()
                         runtimePorts?.let { waitForArtiBootstrap(it) }
                         clearAppDnsCaches()
@@ -469,7 +484,6 @@ class TorProcessManager(
                     }
                 }.fold(
                     onSuccess = {
-                        lastArtiNewNymMs = System.currentTimeMillis()
                         Timber.i("Arti new-identity restart complete")
                         Result.success(Unit)
                     },

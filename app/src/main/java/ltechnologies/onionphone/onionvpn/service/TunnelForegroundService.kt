@@ -714,6 +714,19 @@ class TunnelForegroundService : Service() {
                         )
                         return START_STICKY
                     }
+                } else if (preferences.torEngine == TorEngine.ARTI) {
+                    // Audit circuit M3: cover the Arti stamp here too — TPM
+                    // re-checks under its downtime mutex, but rejecting
+                    // early keeps a duplicate NEWNYM from cancelling
+                    // validation / flickering maintenance pointlessly.
+                    val wait = tor.nextArtiNewNymAllowedMs() - System.currentTimeMillis()
+                    if (wait > 0) {
+                        Timber.w(
+                            "ARTI NEWNYM rate-limited — wait %ds",
+                            ((wait + 999) / 1000),
+                        )
+                        return START_STICKY
+                    }
                 }
                 // Set before launch — avoid TOCTOU double-start.
                 identityRefreshing = true
@@ -2471,7 +2484,10 @@ class TunnelForegroundService : Service() {
         } else {
             0L
         }
-        return maxOf(onion, little)
+        // Audit circuit M3: include the Arti stamp (TPM-owned) so the UI
+        // canNewNym cooldown is truthful on the Arti engine too.
+        val arti = tor.nextArtiNewNymAllowedMs()
+        return maxOf(onion, little, arti)
     }
 
     /**
