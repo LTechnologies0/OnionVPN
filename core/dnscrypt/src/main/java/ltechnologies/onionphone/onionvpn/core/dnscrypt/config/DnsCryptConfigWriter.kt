@@ -217,6 +217,12 @@ object DnsCryptConfigWriter {
             # AAAA answers make apps Happy-Eyeballs onto IPv6 TUN (Signal/WhatsApp).
             # Tor exits + hev IPv6 are slower/flakier than IPv4 — force A-only.
             block_ipv6 = true
+            # Synthesize NXDOMAIN locally for dotless hostnames and undelegated
+            # local zones (.local/.lan/...) instead of leaking them upstream
+            # through Tor (audit DNSCrypt #10; pinned defaults are false,
+            # upstream example.toml recommends true for both).
+            block_unqualified = true
+            block_undelegated = true
             # Prefer classic DNSCrypt stamps over DoH (DoH = TLS to system CA).
             # NOTE (audit DNSCrypt #8): this filter only applies to SOURCE-
             # parsed servers. Upstream loadSources pre-seeds static stamps

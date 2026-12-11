@@ -231,6 +231,8 @@ class DnsCryptConfigWriterTest {
             "netprobe_address = '9.9.9.9:53'",
             "bootstrap_resolvers = ['9.9.9.9:53']",
             "cache = false",
+            "block_unqualified = false", // writer emits true (audit #10); dup would be TOML-fatal
+            "block_undelegated = false",
         )
         for (line in denied) {
             try {

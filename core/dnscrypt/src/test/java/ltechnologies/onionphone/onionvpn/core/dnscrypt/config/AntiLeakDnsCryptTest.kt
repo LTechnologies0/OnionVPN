@@ -31,6 +31,8 @@ class AntiLeakDnsCryptTest(private val requiredSubstring: String) {
             "dnscrypt_ephemeral_keys = true",
             "tls_disable_session_tickets = true",
             "block_ipv6 = true",
+            "block_unqualified = true",
+            "block_undelegated = true",
             "ipv6_servers = false",
             "ipv4_servers = true",
             "proxy = 'socks5://${TunnelEndpoints.SOCKS_DNSCRYPT_USER}:${TunnelEndpoints.SOCKS_DNSCRYPT_PASS}",
