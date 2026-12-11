@@ -257,11 +257,14 @@ object DnsCryptConfigWriter {
             lb_strategy = 'p2'
             lb_estimator = false
             cert_refresh_delay = 240
-            ${if (preferences.dnsCryptQueryPadding) {
-                "# query_padding: DNSCrypt pads by protocol; prefer DoH padding if .so supports it"
-            } else {
-                "# query_padding disabled by preference (protocol may still pad)"
-            }}
+            # NOTE (audit DNSCrypt #9): there is deliberately NO query_padding
+            # directive and no preference for it. The pinned dnscrypt-proxy
+            # Config has no such field (padding is internal to the DNSCrypt/
+            # DoH transports; broken-padding servers are handled per-server
+            # via [broken_implementations] broken_query_padding) and
+            # ConfigLoad fatally rejects unsupported keys. The old
+            # dnsCryptQueryPadding switch therefore only flipped comments
+            # while forcing a tunnel restart — removed.
             # NOTE: there is deliberately NO block_ecs directive. Pinned
             # dnscrypt-proxy (@434f38d) has no such option (Config struct has
             # no ECS field; the shipped .so contains no "block_ecs" string)

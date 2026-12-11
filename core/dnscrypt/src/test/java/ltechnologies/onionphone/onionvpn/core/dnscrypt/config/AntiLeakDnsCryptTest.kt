@@ -134,22 +134,15 @@ class AntiLeakDnsCryptAnonymizedTest {
 
     @Test
     fun paddingCommentEmitted_noBlockEcsDirective() {
-        val on = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
-            preferences = TunnelPreferences(dnsCryptQueryPadding = true),
-        )
-        assertTrue(on.contains("query_padding:"))
+        // Audit DNSCrypt #9: no query_padding preference/directive exists at
+        // the pin (ConfigLoad rejects unsupported keys); only the NOTE.
+        val config = DnsCryptConfigWriter.write(configDirectory = "/tmp")
+        assertTrue(config.contains("# NOTE (audit DNSCrypt #9)"))
         // Pinned dnscrypt-proxy has no block_ecs option and fatally rejects
-        // unknown keys — the directive must never be emitted (the word may
+        // unknown keys — the directives must never be emitted (the words may
         // appear in comments; check directive lines only).
-        assertFalse(on.lineSequence().any { it.trim().startsWith("block_ecs") })
-        assertFalse(on.lineSequence().any { it.trim().startsWith("netprobe_timeout") })
-
-        val off = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
-            preferences = TunnelPreferences(dnsCryptQueryPadding = false),
-        )
-        assertTrue(off.contains("query_padding disabled"))
-        assertFalse(off.lineSequence().any { it.trim().startsWith("block_ecs") })
+        assertFalse(config.lineSequence().any { it.trim().startsWith("block_ecs") })
+        assertFalse(config.lineSequence().any { it.trim().startsWith("query_padding") })
+        assertFalse(config.lineSequence().any { it.trim().startsWith("netprobe_timeout") })
     }
 }

@@ -1620,11 +1620,6 @@ fun SettingsScreen(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        PrefSwitch(
-            label = "Prefer DNS query padding",
-            checked = local.dnsCryptQueryPadding,
-            onChecked = { commit(local.copy(dnsCryptQueryPadding = it), restart = true) },
-        )
         OutlinedButton(
             onClick = {
                 scope.launch {

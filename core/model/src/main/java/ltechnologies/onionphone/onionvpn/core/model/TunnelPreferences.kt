@@ -52,11 +52,6 @@ data class TunnelPreferences(
      */
     val dnsCryptAnonymized: Boolean = false,
     /**
-     * Prefer query padding when the `.so` supports it (privacy draft §8.4).
-     * Harmless no-op on builds that ignore the knob.
-     */
-    val dnsCryptQueryPadding: Boolean = true,
-    /**
      * User dnscrypt-proxy.toml fragment (DNSCrypt audit #3). The old TOML
      * editor wrote the whole generated file directly, so edits vanished on
      * the next start's regeneration. Now the editor edits this persisted,
