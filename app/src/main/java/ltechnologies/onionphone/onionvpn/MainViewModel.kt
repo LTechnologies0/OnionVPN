@@ -197,8 +197,16 @@ class MainViewModel @Inject constructor(
                                 prefs.torExcludeNodes,
                             )
                             if (dnsCrypt.isRunning()) {
+                                // Audit DNSCrypt #4: a failed soft restart (after the
+                                // manager's last-known-good retry) must not leave a
+                                // Connected tunnel with dead DNSCrypt that is only
+                                // logged — escalate to a full restart, whose start
+                                // pipeline fails closed into Blocking on bad prefs.
                                 dnsCrypt.applyPreferences(prefs.dnsCryptServerName, prefs)
-                                    .onFailure { Timber.w(it, "Live DNSCrypt prefs apply failed") }
+                                    .onFailure {
+                                        Timber.e(it, "Live DNSCrypt prefs apply failed — restarting tunnel")
+                                        enqueueRestartLocked(prefs)
+                                    }
                             }
                         }
                     }

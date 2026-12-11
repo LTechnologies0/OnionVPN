@@ -329,7 +329,19 @@ class TunnelForegroundService : Service() {
                     return@launch
                 }
                 dnsCrypt.clearQueryCache().onFailure {
-                    Timber.w(it, "DNSCrypt query cache clear failed")
+                    // Audit DNSCrypt #4: the soft restart killed DNSCrypt and
+                    // the last-known-good retry also failed — escalate to
+                    // kill-switch Blocking instead of staying Connected with
+                    // a dead stub listener. Launched (not called inline) so
+                    // we never deadlock on lifecycleMutex held by a start.
+                    Timber.e(it, "DNSCrypt query cache clear failed — escalating to Blocking")
+                    scope.launch(Dispatchers.IO) {
+                        handleFailure(
+                            message = "DNSCrypt cache-clear restart failed",
+                            fromValidation = false,
+                            stopTorProcesses = false,
+                        )
+                    }
                 }
             }
         }
@@ -386,7 +398,17 @@ class TunnelForegroundService : Service() {
                     socksPortOverride = sidecar,
                     socksUserOverride = dnsUser,
                 ).onFailure {
-                    Timber.e(it, "DNSCrypt resume after onionmasq downtime failed")
+                    // Audit DNSCrypt #4: resume is a soft restart too — a
+                    // failure must not leave bridges unpaused against a dead
+                    // stub while the snapshot claims Connected.
+                    Timber.e(it, "DNSCrypt resume after onionmasq downtime failed — escalating to Blocking")
+                    scope.launch(Dispatchers.IO) {
+                        handleFailure(
+                            message = "DNSCrypt resume after onionmasq downtime failed",
+                            fromValidation = false,
+                            stopTorProcesses = false,
+                        )
+                    }
                 }
                 return@resumeDns
             }
@@ -417,7 +439,14 @@ class TunnelForegroundService : Service() {
                 // Preserve NEWNYM IsolationToken (`dnscrypt-nN`); stop() clears lastSocksUser.
                 socksUserOverride = TunnelEndpoints.dnsCryptSocksUser(),
             ).onFailure {
-                Timber.e(it, "DNSCrypt resume after Tor downtime failed")
+                Timber.e(it, "DNSCrypt resume after Tor downtime failed — escalating to Blocking")
+                scope.launch(Dispatchers.IO) {
+                    handleFailure(
+                        message = "DNSCrypt resume after Tor downtime failed",
+                        fromValidation = false,
+                        stopTorProcesses = false,
+                    )
+                }
             }
         }
         // Tor control-spec: DisableNetwork closes outbound sockets. Pause bridges first
@@ -728,8 +757,13 @@ class TunnelForegroundService : Service() {
                                             Timber.w(it, "DNSCrypt NEWNYM token rotate failed — epoch not bumped")
                                         }
                                     } else {
-                                        dnsCrypt.clearQueryCache()
-                                        rotatedOk = true
+                                        // Audit DNSCrypt #4: respect the clear result
+                                        // (its internal last-good retry already ran);
+                                        // a failed clear must not bump the epoch.
+                                        rotatedOk = dnsCrypt.clearQueryCache().isSuccess
+                                        if (!rotatedOk) {
+                                            Timber.w("DNSCrypt NEWNYM fallback cache-clear failed — epoch not bumped")
+                                        }
                                     }
                                     if (rotatedOk) {
                                         TunnelEndpoints.bumpAppSocksNymEpoch()

@@ -49,6 +49,9 @@ class DnsCryptProcessManager(
     private var lastSocksOverride: Int? = null
     private var lastSocksUser: String? = null
     private var lastServerName: String = "cloudflare"
+
+    /** Last state that started successfully; restored after a failed start (audit DNSCrypt #4). */
+    private var lastGoodState: LifecycleState? = null
     private val lifecycleMutex = Mutex()
     private val lastClearCacheMs = AtomicLong(0L)
 
@@ -108,6 +111,13 @@ class DnsCryptProcessManager(
                 ),
             )
         }
+        val preAttempt = LifecycleState(
+            preferences = this@DnsCryptProcessManager.preferences,
+            serverName = lastServerName,
+            ports = lastPorts,
+            socksOverride = lastSocksOverride,
+            socksUser = lastSocksUser,
+        )
         return OpTrace.stepSuspending("dnscrypt", "start", ProcessLogLevel.INFO) {
             this@DnsCryptProcessManager.preferences = preferences
             lastPorts = ports
@@ -136,6 +146,13 @@ class DnsCryptProcessManager(
                 }
                 OpTrace.info("dnscrypt", "listening on ${ports.dnsCryptListenPort}")
                 Timber.i("DNSCrypt listening on ${ports.dnsCryptListenPort}")
+                lastGoodState = LifecycleState(
+                    preferences = preferences,
+                    serverName = lastServerName,
+                    ports = ports,
+                    socksOverride = socksPortOverride,
+                    socksUser = socksUser,
+                )
                 Result.success(Unit)
             } catch (error: CancellationException) {
                 stopInternal()
@@ -143,6 +160,16 @@ class DnsCryptProcessManager(
             } catch (error: Exception) {
                 OpTrace.error("dnscrypt", "failed to start", error)
                 Timber.e(error, "DNSCrypt failed to start")
+                // Audit DNSCrypt #4: a failed (soft) restart must not leave
+                // the persisted state pointing at the config that just
+                // failed — restore the last state that actually ran so
+                // retries/escalation start from known-good ground.
+                val restore = stateToRestoreAfterFailure(preAttempt, lastGoodState)
+                this@DnsCryptProcessManager.preferences = restore.preferences
+                lastServerName = restore.serverName
+                lastPorts = restore.ports
+                lastSocksOverride = restore.socksOverride
+                lastSocksUser = restore.socksUser
                 stopInternal()
                 Result.failure(TunnelFailure.fromThrowable(error, context = "dnscrypt.start"))
             }
@@ -156,6 +183,7 @@ class DnsCryptProcessManager(
                 lastPorts = null
                 lastSocksOverride = null
                 lastSocksUser = null
+                lastGoodState = null
             }
         }
     }
@@ -175,12 +203,53 @@ class DnsCryptProcessManager(
             val ports = lastPorts ?: return@withLock Result.failure(
                 TunnelFailure.DnsCrypt("reconfigure", "DNSCrypt has no runtime ports"),
             )
-            startLocked(
+            // Audit DNSCrypt #4: preflight-generate the candidate toml
+            // BEFORE startLocked stops the running process. Deterministic
+            // writer rejections (require_* #2, fragment #3) then fail with
+            // the working DNSCrypt untouched instead of killing it first.
+            val candidateUser = lastSocksUser ?: TunnelEndpoints.dnsCryptSocksUser()
+            try {
+                DnsCryptConfigWriter.write(
+                    configDirectory = configDirectory.absolutePath,
+                    serverName = serverName.ifBlank { preferences.dnsCryptServerName },
+                    listenPort = ports.dnsCryptListenPort,
+                    torSocksPort = lastSocksOverride?.takeIf { it > 0 } ?: ports.torDnsCryptSocksPort,
+                    torDnsPort = ports.torDnsPort,
+                    preferences = preferences,
+                    socksUser = candidateUser,
+                )
+            } catch (error: Exception) {
+                Timber.w(error, "DNSCrypt live-apply preflight failed — running process untouched")
+                return@withLock Result.failure(
+                    TunnelFailure.fromThrowable(error, context = "dnscrypt.applyPreferences"),
+                )
+            }
+            val first = startLocked(
                 serverName,
                 ports,
                 preferences,
                 socksPortOverride = lastSocksOverride,
                 socksUserOverride = lastSocksUser,
+            )
+            if (first.isSuccess) {
+                return@withLock first
+            }
+            // Audit DNSCrypt #4: soft restart killed the working process —
+            // retry once with the last state that actually ran.
+            val good = lastGoodState
+            if (!shouldRetryWithLastGood(firstFailed = true, lastGood = good)) {
+                return@withLock first
+            }
+            Timber.w(
+                first.exceptionOrNull(),
+                "DNSCrypt live-apply failed — retrying last-known-good config",
+            )
+            startLocked(
+                good!!.serverName,
+                ports,
+                good.preferences,
+                socksPortOverride = good.socksOverride,
+                socksUserOverride = good.socksUser,
             )
         }
     }
@@ -211,12 +280,32 @@ class DnsCryptProcessManager(
                 return@withLock Result.success(Unit)
             }
             Timber.i("DNSCrypt clearQueryCache — soft restart (flush in-memory DNS cache)")
-            startLocked(
+            val first = startLocked(
                 lastServerName,
                 ports,
                 preferences,
                 socksPortOverride = lastSocksOverride,
                 socksUserOverride = lastSocksUser,
+            )
+            if (first.isSuccess) {
+                return@withLock first
+            }
+            // Audit DNSCrypt #4: retry once with the last-known-good state
+            // (same config that was running) before reporting failure.
+            val good = lastGoodState
+            if (!shouldRetryWithLastGood(firstFailed = true, lastGood = good)) {
+                return@withLock first
+            }
+            Timber.w(
+                first.exceptionOrNull(),
+                "DNSCrypt clearQueryCache restart failed — retrying last-known-good config",
+            )
+            startLocked(
+                good!!.serverName,
+                ports,
+                good.preferences,
+                socksPortOverride = good.socksOverride,
+                socksUserOverride = good.socksUser,
             )
         }
     }
@@ -395,8 +484,27 @@ class DnsCryptProcessManager(
         }
     }
 
+    /** Persisted lifecycle tuple (last-known-good tracking, audit DNSCrypt #4). */
+    internal data class LifecycleState(
+        val preferences: TunnelPreferences,
+        val serverName: String,
+        val ports: TunnelRuntimePorts?,
+        val socksOverride: Int?,
+        val socksUser: String?,
+    )
+
     companion object {
         const val LOG_TAG = "dnscrypt"
+
+        /** State to restore after a failed start: last good if any, else the pre-attempt state. */
+        internal fun stateToRestoreAfterFailure(
+            preAttempt: LifecycleState,
+            lastGood: LifecycleState?,
+        ): LifecycleState = lastGood ?: preAttempt
+
+        /** Soft restarts retry once with last-good; plain starts never do (NEWNYM token semantics). */
+        internal fun shouldRetryWithLastGood(firstFailed: Boolean, lastGood: LifecycleState?): Boolean =
+            firstFailed && lastGood != null
         /** Avoid thrashing on Wi‑Fi blips that chain CLEARDNSCACHE + soft recovery. */
         private const val CLEAR_CACHE_COOLDOWN_MS = 5_000L
 

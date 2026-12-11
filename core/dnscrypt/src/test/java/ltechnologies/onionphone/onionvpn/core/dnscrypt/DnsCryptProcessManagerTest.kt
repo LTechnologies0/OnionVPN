@@ -1,7 +1,10 @@
 package ltechnologies.onionphone.onionvpn.core.dnscrypt
 
+import ltechnologies.onionphone.onionvpn.core.model.TunnelPreferences
+import ltechnologies.onionphone.onionvpn.core.model.TunnelRuntimePorts
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -30,5 +33,50 @@ class DnsCryptProcessManagerTest {
         assertTrue(DnsCryptProcessManager.isTokenRegression("dnscrypt-n4", "dnscrypt-n5"))
         assertTrue(DnsCryptProcessManager.isTokenRegression("dnscrypt", "dnscrypt-n5"))
         assertTrue(DnsCryptProcessManager.isTokenRegression(null, "dnscrypt-n5"))
+    }
+
+    // Audit DNSCrypt #4: last-known-good restore / soft-restart retry decision.
+
+    private fun state(server: String) = DnsCryptProcessManager.LifecycleState(
+        preferences = TunnelPreferences(dnsCryptServerName = server),
+        serverName = server,
+        ports = TunnelRuntimePorts(
+            torSocksPort = 9050,
+            torDnsCryptSocksPort = 9051,
+            torProbeSocksPort = 9052,
+            torOpenVpnSocksPort = 9054,
+            torHttpTunnelPort = 9055,
+            torDnsPort = 9053,
+            dnsCryptListenPort = 5354,
+        ),
+        socksOverride = null,
+        socksUser = "dnscrypt",
+    )
+
+    @Test
+    fun stateToRestoreAfterFailure_prefersLastGood() {
+        val preAttempt = state("cloudflare")
+        val lastGood = state("cs-de")
+        assertSame(
+            lastGood,
+            DnsCryptProcessManager.stateToRestoreAfterFailure(preAttempt, lastGood),
+        )
+    }
+
+    @Test
+    fun stateToRestoreAfterFailure_fallsBackToPreAttempt() {
+        val preAttempt = state("cloudflare")
+        assertSame(
+            preAttempt,
+            DnsCryptProcessManager.stateToRestoreAfterFailure(preAttempt, null),
+        )
+    }
+
+    @Test
+    fun shouldRetryWithLastGood_onlyWhenFailedAndLastGoodExists() {
+        assertTrue(DnsCryptProcessManager.shouldRetryWithLastGood(true, state("cs-de")))
+        assertFalse(DnsCryptProcessManager.shouldRetryWithLastGood(false, state("cs-de")))
+        assertFalse(DnsCryptProcessManager.shouldRetryWithLastGood(true, null))
+        assertFalse(DnsCryptProcessManager.shouldRetryWithLastGood(false, null))
     }
 }
