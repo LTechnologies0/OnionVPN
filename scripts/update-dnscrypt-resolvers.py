@@ -66,6 +66,13 @@ def main() -> None:
     sig = download("public-resolvers.md.minisig")
     (ASSETS / "public-resolvers.md").write_bytes(md)
     (ASSETS / "public-resolvers.md.minisig").write_bytes(sig)
+    # Anonymized-DNS relay list, seeded offline alongside the resolver
+    # catalog (audit DNSCrypt #7). Neither file feeds the generated
+    # Kotlin catalog; both are asset-seeded caches at runtime.
+    relays = download("relays.md")
+    relays_sig = download("relays.md.minisig")
+    (ASSETS / "relays.md").write_bytes(relays)
+    (ASSETS / "relays.md.minisig").write_bytes(relays_sig)
     servers = parse(md.decode("utf-8"))
 
     lines = [

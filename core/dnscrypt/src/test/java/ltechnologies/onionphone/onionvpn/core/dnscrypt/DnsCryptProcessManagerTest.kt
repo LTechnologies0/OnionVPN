@@ -104,6 +104,28 @@ class DnsCryptProcessManagerTest {
         }
     }
 
+    // Audit DNSCrypt #7: source-cache seeding covers relays; never clobber.
+
+    @Test
+    fun sourceCacheFiles_coverPublicResolversAndRelaysPairs() {
+        assertEquals(
+            listOf(
+                "public-resolvers.md",
+                "public-resolvers.md.minisig",
+                "relays.md",
+                "relays.md.minisig",
+            ),
+            DnsCryptProcessManager.SOURCE_CACHE_FILES,
+        )
+    }
+
+    @Test
+    fun shouldSeedSourceCache_absentOrEmptyOnly() {
+        assertTrue(DnsCryptProcessManager.shouldSeedSourceCache(destExists = false, destLength = 0L))
+        assertTrue(DnsCryptProcessManager.shouldSeedSourceCache(destExists = true, destLength = 0L))
+        assertFalse(DnsCryptProcessManager.shouldSeedSourceCache(destExists = true, destLength = 123L))
+    }
+
     @Test
     fun shouldRetryWithLastGood_onlyWhenFailedAndLastGoodExists() {
         assertTrue(DnsCryptProcessManager.shouldRetryWithLastGood(true, state("cs-de")))

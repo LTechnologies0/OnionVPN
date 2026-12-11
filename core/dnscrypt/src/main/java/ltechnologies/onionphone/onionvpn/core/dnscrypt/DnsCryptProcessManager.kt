@@ -505,20 +505,36 @@ class DnsCryptProcessManager(
         )
     }
 
-    /** Seed offline public-resolvers cache (+ minisig) so sources work before Tor refresh. */
+    /**
+     * Seed offline source caches (public-resolvers + relays, each with its
+     * minisig) so sources work before any network refresh.
+     *
+     * Audit DNSCrypt #7: seed ONLY when absent (an existing file may be a
+     * proxy-refreshed catalog — overwriting it every start clobbered the
+     * refresh back to the bundled snapshot AND reset its mtime, so the
+     * 72h refresh_delay clock restarted on every start and the catalog
+     * never actually refreshed). Writes are atomic via temp sibling +
+     * rename so a killed start cannot leave a truncated cache that the
+     * proxy would then parse as authoritative. relays.md was previously
+     * never seeded at all, leaving anonymized mode with no offline relay
+     * list despite the [sources.'relays'] cache_file being configured.
+     */
     private fun seedPublicResolversCache() {
-        val names = listOf(
-            DnsCryptPublicResolvers.SOURCE_CACHE_FILE,
-            "${DnsCryptPublicResolvers.SOURCE_CACHE_FILE}.minisig",
-        )
-        for (name in names) {
+        for (name in SOURCE_CACHE_FILES) {
             val dest = File(configDirectory, name)
+            if (!shouldSeedSourceCache(dest.exists(), dest.length())) continue
+            val tmp = File(configDirectory, "$name.tmp-seed")
             runCatching {
                 context.assets.open(name).use { input ->
-                    dest.outputStream().use { output -> input.copyTo(output) }
+                    tmp.outputStream().use { output -> input.copyTo(output) }
+                }
+                if (!tmp.renameTo(dest)) {
+                    tmp.delete()
+                    throw java.io.IOException("rename seed failed for $name")
                 }
             }.onFailure { err ->
                 Timber.w(err, "Failed to seed DNSCrypt asset %s", name)
+                runCatching { tmp.delete() }
             }
         }
     }
@@ -580,6 +596,21 @@ class DnsCryptProcessManager(
         /** Bounded process-stop waits (audit DNSCrypt #6). */
         private const val PROCESS_STOP_WAIT_MS = 2_000L
         private const val LOG_PUMP_JOIN_MS = 2_000L
+
+        /** Anonymized-DNS relay source cache (writer's [sources.'relays'] cache_file). */
+        internal const val RELAYS_CACHE_FILE = "relays.md"
+
+        /** Source cache files seeded offline (audit DNSCrypt #7). */
+        internal val SOURCE_CACHE_FILES: List<String> = listOf(
+            DnsCryptPublicResolvers.SOURCE_CACHE_FILE,
+            "${DnsCryptPublicResolvers.SOURCE_CACHE_FILE}.minisig",
+            RELAYS_CACHE_FILE,
+            "$RELAYS_CACHE_FILE.minisig",
+        )
+
+        /** Seed only absent/empty caches — never clobber a refreshed catalog (audit DNSCrypt #7). */
+        internal fun shouldSeedSourceCache(destExists: Boolean, destLength: Long): Boolean =
+            !destExists || destLength == 0L
 
         /** NEWNYM epoch encoded in a DNSCrypt SOCKS username ("dnscrypt" -> 0, "dnscrypt-n12" -> 12). */
         internal fun socksEpochOf(user: String?): Int {
