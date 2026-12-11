@@ -109,12 +109,12 @@ class TunnelForegroundService : Service() {
     /** Idempotent teardown for STOP/REVOKED/onDestroy. */
     private val teardownOnce = AtomicBoolean(false)
     /** PARTIAL_WAKE_LOCK while tunnel up (OnionShare/onionwrapper pattern). */
-    private var tunnelWakeLock: PowerManager.WakeLock? = null
-    private var tunnelJob: Job? = null
-    private var validationJob: Job? = null
-    private var throughputJob: Job? = null
-    private var forwarderWatchJob: Job? = null
-    private var newNymJob: Job? = null
+    @Volatile private var tunnelWakeLock: PowerManager.WakeLock? = null
+    @Volatile private var tunnelJob: Job? = null
+    @Volatile private var validationJob: Job? = null
+    @Volatile private var throughputJob: Job? = null
+    @Volatile private var forwarderWatchJob: Job? = null
+    @Volatile private var newNymJob: Job? = null
     @Volatile private var identityRefreshing: Boolean = false
     /** Soft UI/service debounce for C Tor NEWNYM (Tor defers ~10s, returns 250 OK). */
     @Volatile private var lastLittleTNewNymMs: Long = 0L
@@ -141,16 +141,16 @@ class TunnelForegroundService : Service() {
      * all gates (phase/cooldown/engine) re-evaluate at replay time.
      */
     @Volatile private var pendingNewNym = false
-    private var preferences = TunnelPreferences()
-    private var runtimePorts: TunnelRuntimePorts? = null
+    @Volatile private var preferences = TunnelPreferences()
+    @Volatile private var runtimePorts: TunnelRuntimePorts? = null
     private val bandwidthSampler by lazy { TorBandwidthSampler(applicationInfo.uid) }
     private val throughputTracker by lazy { TunnelThroughputTracker(bandwidthSampler) }
     private val stabilityRecovery by lazy { TunnelStabilityRecovery(tor, scope) }
     private val throughputText: String get() = throughputTracker.displayText
     private val notifications by lazy { TunnelNotifications(this) }
-    private var lastNotificationText: String? = null
-    private var lastNotificationUpdateMs: Long = 0L
-    private var lastNotificationPhase: TunnelPhase? = null
+    @Volatile private var lastNotificationText: String? = null
+    @Volatile private var lastNotificationUpdateMs: Long = 0L
+    @Volatile private var lastNotificationPhase: TunnelPhase? = null
     private val vpnBridge by lazy { TunnelVpnBridge(this) }
     private val artiSocksRoleMux = ArtiSocksRoleMux()
     private var socksDnsBootstrapRelay:
@@ -162,11 +162,11 @@ class TunnelForegroundService : Service() {
     /** Match C Tor / Arti ~10.5s NEWNYM rate limit on onionmasq refreshCircuits. */
     @Volatile private var lastOnionmasqNewNymMs: Long = 0L
     private val pacServer by lazy { PacProxyServer() }
-    private var torNativePackageReceiver: BroadcastReceiver? = null
-    private var torNativePackageRebindJob: Job? = null
+    @Volatile private var torNativePackageReceiver: BroadcastReceiver? = null
+    @Volatile private var torNativePackageRebindJob: Job? = null
     /** Backoff retries when Always-On / Private Space unlock leaves us in Blocking. */
     private val alwaysOnRecoveryAttempt = AtomicInteger(0)
-    private var blockingRecoveryJob: Job? = null
+    @Volatile private var blockingRecoveryJob: Job? = null
 
     private fun isOnionmasqPlane(): Boolean =
         OnionVpnService.vpnDataPlane.value == TunDataPlane.ONIONMASQ
