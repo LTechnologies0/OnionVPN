@@ -689,6 +689,14 @@ class TunnelForegroundService : Service() {
                 newNymJob = null
                 identityRefreshing = false
                 pendingNewNym = false
+                // Audit COR-2: cancel the in-flight start HERE, on the main
+                // thread, before launching the stop sequence. runStartSequence
+                // holds lifecycleMutex for the whole start (bootstrap waits up
+                // to ~120s), so the inside-lock tunnelJob?.cancel() in
+                // runStopSequence is unreachable while start is wedged and
+                // STOP appeared to do nothing for minutes. Mirrors the
+                // ACTION_REVOKED path; the inside-lock cancel stays as backstop.
+                tunnelJob?.cancel()
                 scope.launch { runStopSequence(userInitiated = true) }
                 return START_NOT_STICKY
             }
