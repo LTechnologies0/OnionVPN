@@ -1,5 +1,7 @@
 package ltechnologies.onionphone.onionvpn.core.vpn.firewall
 
+import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -56,6 +58,52 @@ class ConnectionOwnerResolverProcTest {
         assertFalse(matches(expectedLocal, "01010101:0035", isUdp = true))
         // Wildcard IP but concrete wrong remote port is not "unconnected".
         assertFalse(matches("00000000:C350", "00000000:0035", isUdp = true))
+    }
+
+    /**
+     * Audit ADR-2: /proc/net/tcp6 words are little-endian — ::1 port 22
+     * appears as `0000...01000000:0016`, a global v6 with its first word
+     * byte-swapped. Fixtures mirror real kernel lines.
+     */
+    @Test
+    fun ipv6ProcHexMatchesRealTcp6ProcfsLayout() {
+        val loopback = TunnelEndpoints.parseIpv6LiteralBytes("::1")!!
+        assertEquals(
+            "00000000000000000000000001000000:0016",
+            ConnectionOwnerResolver.ipv6ProcHex(loopback, 22),
+        )
+        val global = TunnelEndpoints.parseIpv6LiteralBytes("2001:db8::1")!!
+        assertEquals(
+            "B80D0120000000000000000001000000:1F90",
+            ConnectionOwnerResolver.ipv6ProcHex(global, 8080),
+        )
+    }
+
+    @Test
+    fun ipv6TupleMatchesRealProcLineAndRejectsStraightHex() {
+        val expLocal = ConnectionOwnerResolver.ipv6ProcHex(
+            TunnelEndpoints.parseIpv6LiteralBytes("::1")!!, 22,
+        )
+        val expRemote = ConnectionOwnerResolver.ipv6ProcHex(
+            TunnelEndpoints.parseIpv6LiteralBytes("2001:db8::1")!!, 8080,
+        )
+        val procLocal = "00000000000000000000000001000000:0016"
+        val procRemote = "B80D0120000000000000000001000000:1F90"
+        assertTrue(
+            ConnectionOwnerResolver.procTupleMatches(
+                expLocal, expRemote, procLocal, procRemote, isUdp = false,
+            ),
+        )
+        // Old buggy straight-hex form must NOT match real procfs.
+        assertFalse(
+            ConnectionOwnerResolver.procTupleMatches(
+                expLocal,
+                expRemote,
+                "00000000000000000000000000000001:0016",
+                procRemote,
+                isUdp = false,
+            ),
+        )
     }
 
     @Test

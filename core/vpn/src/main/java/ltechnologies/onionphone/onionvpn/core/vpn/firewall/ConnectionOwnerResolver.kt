@@ -246,16 +246,11 @@ class ConnectionOwnerResolver(context: Context) {
     }
 
     private fun ipv6PortHex(ip: String, port: Int): String {
-        val addr = InetAddress.getByName(ip)
-        val bytes = addr.address
-        if (bytes.size != 16) return ""
-        val ipHex = buildString(32) {
-            for (b in bytes) {
-                append(String.format("%02X", b.toInt() and 0xff))
-            }
-        }
-        val portHex = String.format("%04X", port)
-        return "$ipHex:$portHex"
+        // Strict literal parse (no DNS fallback): callers pass canonical
+        // literals from IpPacketParser / socket addresses.
+        val bytes = ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
+            .parseIpv6LiteralBytes(ip.substringBefore('%')) ?: return ""
+        return ipv6ProcHex(bytes, port)
     }
 
     private fun ipv4PortHex(ip: Int, port: Int): String {
@@ -324,6 +319,26 @@ class ConnectionOwnerResolver(context: Context) {
             }
             if (isWildcardEndpoint(procRemote)) return true
             return procRemote.equals(expectedRemote, ignoreCase = true)
+        }
+
+        /**
+         * Audit ADR-2: /proc/net/tcp6 prints each 32-bit word little-endian
+         * (bytes reversed WITHIN the word) — the old straight hex never
+         * matched a real procfs entry for IPv6 (::1 is `...01000000` in
+         * procfs, straight hex gave `...0001`), silently disabling the
+         * IPv6 UID fallback. IPv4 formatting was already correct.
+         */
+        internal fun ipv6ProcHex(bytes: ByteArray, port: Int): String {
+            require(bytes.size == 16)
+            val ipHex = buildString(32) {
+                for (w in 0 until 4) {
+                    for (i in 3 downTo 0) {
+                        append(String.format("%02X", bytes[4 * w + i].toInt() and 0xff))
+                    }
+                }
+            }
+            val portHex = String.format("%04X", port)
+            return "$ipHex:$portHex"
         }
 
         private fun isWildcardIp(ip: String): Boolean =
