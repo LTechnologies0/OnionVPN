@@ -132,6 +132,15 @@ class TunnelForegroundService : Service() {
         val stopTorProcesses: Boolean,
     )
     @Volatile private var pendingTunnelFailure: PendingTunnelFailure? = null
+    /**
+     * Audit circuit M7: NEWNYM requested while Tor is in maintenance.
+     * Recorded instead of executing stale intent late (the launch would
+     * cancel validation immediately, then queue on downtimeMutex behind
+     * the recovery that owns the window). Replayed from the throughput
+     * tick via a fresh ACTION_NEWNYM intent once maintenance clears, so
+     * all gates (phase/cooldown/engine) re-evaluate at replay time.
+     */
+    @Volatile private var pendingNewNym = false
     private var preferences = TunnelPreferences()
     private var runtimePorts: TunnelRuntimePorts? = null
     private val bandwidthSampler by lazy { TorBandwidthSampler(applicationInfo.uid) }
@@ -679,6 +688,7 @@ class TunnelForegroundService : Service() {
                 newNymJob?.cancel()
                 newNymJob = null
                 identityRefreshing = false
+                pendingNewNym = false
                 scope.launch { runStopSequence(userInitiated = true) }
                 return START_NOT_STICKY
             }
@@ -690,6 +700,17 @@ class TunnelForegroundService : Service() {
                 if (_snapshot.value.phase != TunnelPhase.Connected) {
                     Timber.w("NEWNYM ignored — phase=%s", _snapshot.value.phase)
                     if (_snapshot.value.phase == TunnelPhase.Idle) stopSelf()
+                    return START_STICKY
+                }
+                // Audit circuit M7: during Tor maintenance the launch below
+                // would cancel validationJob immediately, then queue on
+                // downtimeMutex behind the recovery owning the window and
+                // execute this (by then stale) intent late. Record it and
+                // replay from the throughput tick instead — validation is
+                // left untouched.
+                if (tor.isInMaintenance) {
+                    pendingNewNym = true
+                    Timber.i("NEWNYM deferred — Tor maintenance in progress")
                     return START_STICKY
                 }
                 if (OnionVpnService.vpnDataPlane.value == TunDataPlane.ONIONMASQ) {
@@ -1006,6 +1027,7 @@ class TunnelForegroundService : Service() {
                 tunnelJob?.cancel()
                 newNymJob?.cancel()
                 identityRefreshing = false
+                pendingNewNym = false
                 scope.launch {
                     lifecycleMutex.withLock {
                         tunnelJob = null
@@ -1066,6 +1088,7 @@ class TunnelForegroundService : Service() {
                             newNymJob?.cancel()
                             newNymJob = null
                             identityRefreshing = false
+                            pendingNewNym = false
                         }
                         if (needsReconcile || wedgedStarting) {
                             Timber.w(
@@ -1791,6 +1814,8 @@ class TunnelForegroundService : Service() {
         }
         // This invocation supersedes any earlier deferred failure.
         pendingTunnelFailure = null
+        // Audit circuit M7: leaving Connected makes a deferred NEWNYM stale.
+        pendingNewNym = false
         Timber.e("Tunnel failure: $message (stopTor=$stopTorProcesses fromValidation=$fromValidation)")
         // Keep wake lock in Blocking (Tor may still run); only release on full teardown.
         stopThroughputUpdates()
@@ -1944,6 +1969,8 @@ class TunnelForegroundService : Service() {
             identityRefreshing = false
             // Audit circuit M2: a deferred failure must not outlive STOP.
             pendingTunnelFailure = null
+            // Audit circuit M7: a deferred NEWNYM must not outlive STOP.
+            pendingNewNym = false
             validationJob?.cancel()
             validationJob = null
             stopThroughputUpdates()
@@ -2309,6 +2336,22 @@ class TunnelForegroundService : Service() {
                             stopTorProcesses = deferredFailure.stopTorProcesses,
                         )
                         continue
+                    }
+                    // Audit circuit M7: replay a NEWNYM deferred during
+                    // maintenance. Re-dispatching ACTION_NEWNYM re-checks
+                    // every gate (phase, maintenance, cooldown) at replay
+                    // time instead of executing the stale intent blindly.
+                    if (pendingNewNym && !identityRefreshing &&
+                        newNymJob?.isActive != true
+                    ) {
+                        pendingNewNym = false
+                        Timber.i("Replaying deferred NEWNYM after maintenance")
+                        startService(
+                            Intent(
+                                this@TunnelForegroundService,
+                                TunnelForegroundService::class.java,
+                            ).setAction(ACTION_NEWNYM),
+                        )
                     }
                     if (pendingNetworkRecover) {
                         recoverUnderlyingNetwork(fromPending = true)
