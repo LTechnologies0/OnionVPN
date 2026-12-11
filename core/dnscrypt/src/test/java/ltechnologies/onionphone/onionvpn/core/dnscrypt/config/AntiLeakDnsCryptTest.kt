@@ -13,7 +13,6 @@ class AntiLeakDnsCryptTest(private val requiredSubstring: String) {
     @Test
     fun configContainsRequiredAntiLeakKey() {
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             preferences = TunnelPreferences(dnsCryptForceTcp = false), // must still force true
         )
         assertTrue(
@@ -102,7 +101,6 @@ class AntiLeakDnsCryptForceTcpOverrideTest {
     @Test
     fun forceTcpAlwaysTrueEvenWhenPrefFalse() {
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             preferences = TunnelPreferences(dnsCryptForceTcp = false),
         )
         assertTrue(config.contains("force_tcp = true"))
@@ -114,7 +112,6 @@ class AntiLeakDnsCryptAnonymizedTest {
     @Test
     fun anonymizedOffOmitsRelaysAndAnonymizedDnsBlock() {
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             preferences = TunnelPreferences(dnsCryptAnonymized = false),
         )
         assertFalse(config.contains("[anonymized_dns]"))
@@ -127,7 +124,6 @@ class AntiLeakDnsCryptAnonymizedTest {
         // selections (dnscry.pt-* here); the default cloudflare selection
         // now fails fast (see below) instead of falling back silently.
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             serverName = "dnscry.pt-adelaide-ipv4",
             preferences = TunnelPreferences(dnsCryptAnonymized = true),
         )
@@ -147,7 +143,6 @@ class AntiLeakDnsCryptAnonymizedTest {
         for (selection in listOf("adguard-dns", "cloudflare")) {
             try {
                 DnsCryptConfigWriter.write(
-                    configDirectory = "/tmp",
                     serverName = selection,
                     preferences = TunnelPreferences(dnsCryptAnonymized = true),
                 )
@@ -161,7 +156,6 @@ class AntiLeakDnsCryptAnonymizedTest {
     @Test
     fun anonymizedAuto_passesFilter() {
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             serverName = DnsCryptPublicResolvers.AUTO,
             preferences = TunnelPreferences(dnsCryptAnonymized = true),
         )
@@ -173,7 +167,7 @@ class AntiLeakDnsCryptAnonymizedTest {
     fun paddingCommentEmitted_noBlockEcsDirective() {
         // Audit DNSCrypt #9: no query_padding preference/directive exists at
         // the pin (ConfigLoad rejects unsupported keys); only the NOTE.
-        val config = DnsCryptConfigWriter.write(configDirectory = "/tmp")
+        val config = DnsCryptConfigWriter.write()
         assertTrue(config.contains("# NOTE (audit DNSCrypt #9)"))
         // Pinned dnscrypt-proxy has no block_ecs option and fatally rejects
         // unknown keys — the directives must never be emitted (the words may

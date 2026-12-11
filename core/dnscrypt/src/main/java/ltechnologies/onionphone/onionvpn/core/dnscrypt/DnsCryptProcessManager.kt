@@ -210,7 +210,6 @@ class DnsCryptProcessManager(
             val candidateUser = lastSocksUser ?: TunnelEndpoints.dnsCryptSocksUser()
             try {
                 DnsCryptConfigWriter.write(
-                    configDirectory = configDirectory.absolutePath,
                     serverName = serverName.ifBlank { preferences.dnsCryptServerName },
                     listenPort = ports.dnsCryptListenPort,
                     torSocksPort = lastSocksOverride?.takeIf { it > 0 } ?: ports.torDnsCryptSocksPort,
@@ -502,7 +501,6 @@ class DnsCryptProcessManager(
         val socks = socksPortOverride?.takeIf { it > 0 } ?: ports.torDnsCryptSocksPort
         configFile.writeText(
             DnsCryptConfigWriter.write(
-                configDirectory = configDirectory.absolutePath,
                 serverName = serverName,
                 listenPort = ports.dnsCryptListenPort,
                 torSocksPort = socks,

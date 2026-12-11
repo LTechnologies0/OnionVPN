@@ -79,15 +79,19 @@ object DnsCryptConfigWriter {
     """.trimIndent() + "\n"
 
     /**
-     * @param configDirectory absolute dir for relative blocked_names_file / source cache
      * @param serverName public-resolvers name, legacy alias, or [DnsCryptPublicResolvers.AUTO]
      * @param listenPort loopback stub listener
      * @param torSocksPort DNSCrypt-dedicated Tor SocksPort (arti-mobile SessionGroup, C Tor,
      *   or onionmasq SOCKS sidecar when that plane is active)
      * @param torDnsPort Tor DNSPort for bootstrap/netprobe only
+     *
+     * Relative paths in the emitted toml (blocked_names_file, source
+     * cache_file) are resolved by dnscrypt-proxy against its working
+     * directory, which the spawner sets to the config directory — hence
+     * no configDirectory parameter here (audit DNSCrypt #13: the old one
+     * was accepted and never used).
      */
     fun write(
-        configDirectory: String,
         serverName: String = "cloudflare",
         listenPort: Int = TunnelEndpoints.DNSCRYPT_LISTEN_PORT,
         torSocksPort: Int = TunnelEndpoints.TOR_SOCKS_PORT,

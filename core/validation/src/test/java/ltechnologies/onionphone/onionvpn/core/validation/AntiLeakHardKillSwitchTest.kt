@@ -60,7 +60,6 @@ class AntiLeakDnsCryptConfigValidatorTest {
     @Test
     fun validGeneratedConfigPasses() {
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             listenPort = TunnelEndpoints.DNSCRYPT_LISTEN_PORT,
             torSocksPort = 19051,
             torDnsPort = 19053,
@@ -78,7 +77,7 @@ class AntiLeakDnsCryptConfigValidatorTest {
 
     @Test
     fun missingForceTcpFailsAndTripsKillSwitch() {
-        val bad = DnsCryptConfigWriter.write(configDirectory = "/tmp")
+        val bad = DnsCryptConfigWriter.write()
             .replace("force_tcp = true", "force_tcp = false")
         val check = DnsCryptPathValidator.validateConfigContent(bad, source = "bad")
         assertTrue(check.status == ValidationStatus.Fail)

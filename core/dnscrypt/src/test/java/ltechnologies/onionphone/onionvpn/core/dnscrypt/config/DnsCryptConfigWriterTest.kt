@@ -12,7 +12,7 @@ import org.junit.Test
 class DnsCryptConfigWriterTest {
     @Test
     fun forcesUpstreamThroughTorAndBootstrapThroughDnsPort() {
-        val config = DnsCryptConfigWriter.write(configDirectory = "/tmp")
+        val config = DnsCryptConfigWriter.write()
 
         val proxy =
             "socks5://${TunnelEndpoints.SOCKS_DNSCRYPT_USER}:${TunnelEndpoints.socksDnsCryptPass()}" +
@@ -65,7 +65,6 @@ class DnsCryptConfigWriterTest {
     @Test
     fun autoModeOmitsServerNamesAndStaticStamp() {
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             serverName = DnsCryptPublicResolvers.AUTO,
         )
         assertFalse(config.contains("server_names ="))
@@ -76,7 +75,6 @@ class DnsCryptConfigWriterTest {
     @Test
     fun multiServerNames_emitsStaticBlocks() {
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             serverName = "cloudflare,adguard-dns",
         )
         assertTrue(config.contains("server_names = ['cloudflare', 'adguard-dns']"))
@@ -104,7 +102,6 @@ class DnsCryptConfigWriterTest {
     @Test
     fun namedMode_dropsResolversViolatingRequireFilters() {
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             serverName = "adguard-dns,cloudflare",
             preferences = TunnelPreferences(dnsCryptRequireNoFilter = true),
         )
@@ -116,7 +113,6 @@ class DnsCryptConfigWriterTest {
     @Test
     fun namedMode_filteringResolverKeptWhenNoFilterNotRequired() {
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             serverName = "adguard-dns",
             preferences = TunnelPreferences(
                 dnsCryptRequireNoLog = true,
@@ -132,7 +128,6 @@ class DnsCryptConfigWriterTest {
     fun namedMode_allViolating_failsClosed() {
         try {
             DnsCryptConfigWriter.write(
-                configDirectory = "/tmp",
                 serverName = "adguard-dns",
                 preferences = TunnelPreferences(dnsCryptRequireNoFilter = true),
             )
@@ -147,7 +142,6 @@ class DnsCryptConfigWriterTest {
     fun namedMode_hardenedPresetSelectionStillStarts() {
         // Settings "hardened profile": adguard-dns + NoLog/DNSSEC, NoFilter off.
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             serverName = "adguard-dns",
             preferences = TunnelPreferences(
                 dnsCryptRequireNoLog = true,
@@ -162,7 +156,6 @@ class DnsCryptConfigWriterTest {
     @Test
     fun autoMode_requireFiltersStillOmitServerNames() {
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             serverName = DnsCryptPublicResolvers.AUTO,
             preferences = TunnelPreferences(dnsCryptRequireNoFilter = true),
         )
@@ -176,7 +169,6 @@ class DnsCryptConfigWriterTest {
     fun fragment_mergedBeforeBlockedNamesSection() {
         val fragment = "# mine\nreject_ttl = 600\n\n[broken_implementations]\nfragments_blocked = ['cisco']\n"
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             preferences = TunnelPreferences(dnsCryptTomlUserFragment = fragment),
         )
         assertTrue(config.contains("reject_ttl = 600"))
@@ -194,7 +186,7 @@ class DnsCryptConfigWriterTest {
 
     @Test
     fun fragment_blankLeavesNoMarker() {
-        val config = DnsCryptConfigWriter.write(configDirectory = "/tmp")
+        val config = DnsCryptConfigWriter.write()
         assertFalse(config.contains("validated user fragment"))
         assertEquals("", DnsCryptConfigWriter.validateUserFragment("  \n "))
     }
@@ -294,7 +286,6 @@ class DnsCryptConfigWriterTest {
     fun fragmentInvalidAtWriteTimeFailsClosed() {
         try {
             DnsCryptConfigWriter.write(
-                configDirectory = "/tmp",
                 preferences = TunnelPreferences(dnsCryptTomlUserFragment = "ignore_system_dns = false"),
             )
             fail("expected write-time fragment validation to throw")
@@ -345,7 +336,7 @@ class DnsCryptConfigWriterTest {
         // bypass the source filter) — behavior is explicit (Timber warning
         // at write time), and AQ peers cs-de/cs-nl hedge the TLS-over-Tor
         // flakiness via ensureTorFriendlyServers.
-        val config = DnsCryptConfigWriter.write(configDirectory = "/tmp")
+        val config = DnsCryptConfigWriter.write()
         assertTrue(config.contains("doh_servers = false"))
         val cloudflareStatic = config.lineSequence()
             .zipWithNext()
@@ -358,7 +349,6 @@ class DnsCryptConfigWriterTest {
     fun onionmasqSidecarSocksPort_appearsInProxyLine() {
         val sidecar = 19050
         val config = DnsCryptConfigWriter.write(
-            configDirectory = "/tmp",
             torSocksPort = sidecar,
             torDnsPort = 19053,
         )
