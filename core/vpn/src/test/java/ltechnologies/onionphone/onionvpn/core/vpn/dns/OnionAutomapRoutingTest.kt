@@ -66,6 +66,33 @@ class OnionAutomapRoutingTest {
         DnsHostnameCache.clear()
     }
 
+    /** Audit ADR-5: lenient spellings rejected; canonical still builds. */
+    @Test
+    fun automapReply_rejectsNonStrictIpv4Spellings() {
+        val qname = encodeDnsName(ddgOnion)
+        val dns = byteArrayOf(
+            0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ) + qname + byteArrayOf(0x00, 0x01, 0x00, 0x01)
+        // Valid canonical address still builds a response.
+        assertTrue(DnsOnionAutomapReply.buildAResponse(dns, 0, dns.size, "10.192.0.7") != null)
+        val rejected = listOf(
+            "010.0.0.1", // leading zero (octal ambiguity)
+            "1.2.3.4.5", // five labels
+            "1.2.3.+4", // signed label (toIntOrNull accepted)
+            "1.2.3.-4",
+            "999.1.1.1",
+            "1.2.3",
+            "1..2.3",
+            "",
+        )
+        for (bad in rejected) {
+            assertTrue(
+                "must reject '$bad'",
+                DnsOnionAutomapReply.buildAResponse(dns, 0, dns.size, bad) == null,
+            )
+        }
+    }
+
     @Test
     fun onionmasqAutomapDivert_requiresHostnameRewriteNotRawIp() {
         // onionmasq smoltcp cannot CONNECT to synth Automap IPs — SOCKS5A must

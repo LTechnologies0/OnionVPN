@@ -1,5 +1,7 @@
 package ltechnologies.onionphone.onionvpn.core.vpn.dns
 
+import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
+
 /**
  * Builds a minimal DNS response with a single A record for app-side Automap (Arti).
  *
@@ -18,8 +20,17 @@ object DnsOnionAutomapReply {
      */
     fun buildAResponse(queryDns: ByteArray, queryOffset: Int, queryLen: Int, ipv4: String): ByteArray? {
         if (queryLen < 12 || queryOffset < 0 || queryOffset + queryLen > queryDns.size) return null
-        val octets = ipv4.split('.').mapNotNull { it.toIntOrNull()?.takeIf { v -> v in 0..255 } }
-        if (octets.size != 4) return null
+        // Audit ADR-5: strict dotted-quad only. The old split/toIntOrNull
+        // accepted leading zeros ("010.0.0.1") and signed labels
+        // ("1.2.3.+4") — octal/odd spellings other parsers may read as
+        // different addresses than the bytes we emit.
+        val ipInt = TunnelEndpoints.parseIpv4Literal(ipv4) ?: return null
+        val octets = intArrayOf(
+            (ipInt ushr 24) and 0xff,
+            (ipInt ushr 16) and 0xff,
+            (ipInt ushr 8) and 0xff,
+            ipInt and 0xff,
+        )
 
         val questionEnd = questionSectionEnd(queryDns, queryOffset, queryLen) ?: return null
         val questionLen = questionEnd - queryOffset
