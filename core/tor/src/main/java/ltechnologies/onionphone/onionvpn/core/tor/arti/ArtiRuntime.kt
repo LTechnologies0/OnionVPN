@@ -15,6 +15,9 @@ import ltechnologies.onionphone.onionvpn.core.tor.lifecycle.TorReadiness
 import org.torproject.arti.ArtiControlNative
 import org.torproject.arti.ArtiMobileNative
 import timber.log.Timber
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * In-process Arti (Rust) proxy via Guardian Project `arti-mobile`.
@@ -30,8 +33,33 @@ internal class ArtiRuntime(
     @Volatile
     private var running: Boolean = false
 
-    private var lastPorts: TunnelRuntimePorts? = null
-    private var lastPreferences: TunnelPreferences? = null
+    /**
+     * Audit COR-3: ports+preferences published as ONE [@Volatile] immutable
+     * holder. The previous two plain vars could be read as a torn pair
+     * (new ports + old prefs) by restart paths running on another thread.
+     * [ports] stays nullable to preserve the old "prefs updated before any
+     * start" state exactly.
+     */
+    private data class LastConfig(
+        val ports: TunnelRuntimePorts?,
+        val preferences: TunnelPreferences,
+    )
+
+    @Volatile
+    private var lastConfig: LastConfig? = null
+
+    /**
+     * Audit COR-3: serializes ONLY the ArtiMobileNative start/stop JNI calls
+     * themselves — not the bootstrap/listener waits around them. TPM paths
+     * are not uniformly locked (start/stop take no downtimeMutex; NEWNYM/
+     * recover/setBridges hold downtimeMutex while calling start()), so a
+     * coroutine Mutex around whole operations would deadlock on reentry;
+     * a per-call ReentrantLock cannot (JNI calls are leaves — traced: no
+     * start/stop JNI call re-enters ArtiRuntime lifecycle). Upstream
+     * arti-mobile thread-safety for concurrent start/stop is UNVERIFIED —
+     * this gate is defense-in-depth, not a claim about upstream behavior.
+     */
+    private val jniGate = ArtiJniGate()
 
     val cacheDirectory: File
         get() = File(context.cacheDir, "arti_cache").also { it.mkdirs() }
@@ -70,8 +98,7 @@ internal class ArtiRuntime(
         preferences: TunnelPreferences,
     ) {
         OpTrace.stepSuspending("arti", "stop_and_await") { stopAndAwait() }
-        lastPorts = ports
-        lastPreferences = preferences
+        lastConfig = LastConfig(ports, preferences)
         writeCircuitTimingPref(
             preferences.torMaxCircuitDirtinessSec,
             preferences.torNewCircuitPeriodSec,
@@ -232,17 +259,19 @@ internal class ArtiRuntime(
         // Floor at Arti default; still honor larger UI values.
         val pred = artiPredictionLifetimeSec(predictionLifetimeSec)
         writeCircuitTimingPref(dirt, predictionLifetimeSec)
-        lastPreferences = (lastPreferences ?: TunnelPreferences()).copy(
+        val cfgBefore = lastConfig
+        val mergedPrefs = (cfgBefore?.preferences ?: TunnelPreferences()).copy(
             torMaxCircuitDirtinessSec = dirt,
             // Persist the C Tor NewCircuitPeriod the UI asked for; Arti uses [pred] separately.
             torNewCircuitPeriodSec = predictionLifetimeSec.coerceIn(10, 86_400),
         )
+        lastConfig = LastConfig(cfgBefore?.ports, mergedPrefs)
         if (!ArtiControlNative.isAvailable()) return false
         val ok = ArtiControlNative.applyCircuitTiming(dirt, pred)
-        lastPorts?.let { ports ->
+        cfgBefore?.ports?.let { ports ->
             writeStatus(
                 ports,
-                lastPreferences ?: TunnelPreferences(),
+                mergedPrefs,
                 ready = running,
                 dirtinessApplied = ok,
                 predictionLifetimeApplied = pred,
@@ -253,7 +282,7 @@ internal class ArtiRuntime(
 
     /** @deprecated Prefer [applyCircuitTimingLive]. */
     fun applyMaxDirtinessLive(maxDirtinessSec: Int): Boolean {
-        val period = lastPreferences?.torNewCircuitPeriodSec ?: maxDirtinessSec
+        val period = lastConfig?.preferences?.torNewCircuitPeriodSec ?: maxDirtinessSec
         return applyCircuitTimingLive(maxDirtinessSec, period)
     }
 
@@ -263,7 +292,11 @@ internal class ArtiRuntime(
      */
     fun applyExitCountryLive(exitNodesRaw: String): Boolean {
         writePathPrefs(exitNodesRaw)
-        lastPreferences = (lastPreferences ?: TunnelPreferences()).copy(torExitNodes = exitNodesRaw)
+        val cfg = lastConfig
+        lastConfig = LastConfig(
+            cfg?.ports,
+            (cfg?.preferences ?: TunnelPreferences()).copy(torExitNodes = exitNodesRaw),
+        )
         if (ArtiControlNative.controlApiVersion() < 2) return false
         val codes = parseCountryCodes(exitNodesRaw)
         return when {
@@ -298,18 +331,19 @@ internal class ArtiRuntime(
      * Parity with C Tor SIGNAL NEWNYM for a full-device VPN client.
      */
     suspend fun restartForNewIdentity() {
-        val ports = lastPorts ?: throw IOException("Arti has no runtime ports for NEWNYM")
-        val prefs = lastPreferences ?: TunnelPreferences()
+        // Single snapshot read — ports+prefs can never be a torn pair (COR-3).
+        val cfg = lastConfig
+        val ports = cfg?.ports ?: throw IOException("Arti has no runtime ports for NEWNYM")
         Timber.i("Arti new-identity: restarting runtime socks=%d", ports.torSocksPort)
-        start(ports, prefs)
+        start(ports, cfg.preferences)
     }
 
     /** Hard network recovery: full Arti restart (no DisableNetwork equivalent). */
     suspend fun restartHard() {
-        val ports = lastPorts ?: throw IOException("Arti has no runtime ports for hard recovery")
-        val prefs = lastPreferences ?: TunnelPreferences()
+        val cfg = lastConfig
+        val ports = cfg?.ports ?: throw IOException("Arti has no runtime ports for hard recovery")
         Timber.w("Arti hard recovery: restarting runtime")
-        start(ports, prefs)
+        start(ports, cfg.preferences)
     }
 
     /**
@@ -317,14 +351,15 @@ internal class ArtiRuntime(
      * Bridges are re-passed to JNI — the arti-mobile equivalent of live SETCONF Bridge.
      */
     suspend fun restartWithPreferences(preferences: TunnelPreferences) {
-        val ports = lastPorts ?: throw IOException("Arti has no runtime ports for reconfigure")
+        val ports = lastConfig?.ports
+            ?: throw IOException("Arti has no runtime ports for reconfigure")
         Timber.i("Arti reconfigure+restart bridges=%d", TorBridgeConfig.parseLines(preferences.torBridges).size)
         start(ports, preferences)
     }
 
-    fun currentPreferences(): TunnelPreferences? = lastPreferences
+    fun currentPreferences(): TunnelPreferences? = lastConfig?.preferences
 
-    fun currentPorts(): TunnelRuntimePorts? = lastPorts
+    fun currentPorts(): TunnelRuntimePorts? = lastConfig?.ports
 
     fun stop() {
         signalNativeStop()
@@ -335,14 +370,15 @@ internal class ArtiRuntime(
      * Required before [start] — native AMEx rejects start while state is `Stopping`.
      */
     suspend fun stopAndAwait(timeoutMs: Long = STOP_AWAIT_TIMEOUT_MS) {
-        val previousSocks = lastPorts?.torSocksPort
+        val previousSocks = lastConfig?.ports?.torSocksPort
         signalNativeStop()
         awaitNativeIdle(previousSocksPort = previousSocks, timeoutMs = timeoutMs)
         logBuffer.flush()
     }
 
     private fun signalNativeStop() {
-        runCatching { ArtiMobileNative.stop() }
+        // COR-3: JNI stop serialized against JNI start via the lifecycle gate.
+        runCatching { jniGate.withGate { ArtiMobileNative.stop() } }
             .onFailure { Timber.w(it, "Arti stop failed") }
         running = false
         runCatching { statusFile.delete() }
@@ -373,17 +409,20 @@ internal class ArtiRuntime(
         bridgeText: String?,
         ptPath: File?,
     ): String = try {
-        ArtiMobileNative.start(
-            cacheDir = cacheDirectory.absolutePath,
-            stateDir = stateDirectory.absolutePath,
-            obfs4Port = 0,
-            snowflakePort = 0,
-            obfs4proxyPath = ptPath?.absolutePath,
-            bridgeLines = bridgeText,
-            socksPort = ports.torSocksPort,
-            dnsPort = ports.torDnsPort,
-            logListener = { chunk -> logBuffer.accept(chunk) },
-        )
+        // COR-3: JNI start serialized against JNI stop via the lifecycle gate.
+        jniGate.withGate {
+            ArtiMobileNative.start(
+                cacheDir = cacheDirectory.absolutePath,
+                stateDir = stateDirectory.absolutePath,
+                obfs4Port = 0,
+                snowflakePort = 0,
+                obfs4proxyPath = ptPath?.absolutePath,
+                bridgeLines = bridgeText,
+                socksPort = ports.torSocksPort,
+                dnsPort = ports.torDnsPort,
+                logListener = { chunk -> logBuffer.accept(chunk) },
+            )
+        }
     } catch (error: Throwable) {
         running = false
         throw TunnelFailure.TorBinary(
@@ -553,6 +592,32 @@ internal class ArtiRuntime(
         fun singleExitCountryOrNull(raw: String): String? {
             val codes = parseCountryCodes(raw)
             return codes.singleOrNull()
+        }
+    }
+}
+
+/**
+ * Audit COR-3: per-call gate serializing ArtiMobileNative start/stop JNI
+ * entry. [ReentrantLock] (not a coroutine Mutex) because the guarded calls
+ * are synchronous leaf JNI calls reachable from non-suspend APIs
+ * ([ArtiRuntime.stop]) and from TPM paths already holding downtimeMutex —
+ * whole-operation locking would deadlock, per-call locking cannot.
+ * [maxConcurrentEntry] is test observability: in production it stays 1.
+ */
+internal class ArtiJniGate {
+    private val lock = ReentrantLock()
+    private val inFlight = AtomicInteger(0)
+
+    /** High-water mark of simultaneous entries; >1 would mean the gate leaked. */
+    val maxConcurrentEntry = AtomicInteger(0)
+
+    fun <T> withGate(block: () -> T): T = lock.withLock {
+        val now = inFlight.incrementAndGet()
+        maxConcurrentEntry.updateAndGet { prev -> maxOf(prev, now) }
+        try {
+            block()
+        } finally {
+            inFlight.decrementAndGet()
         }
     }
 }
