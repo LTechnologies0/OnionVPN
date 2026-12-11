@@ -15,8 +15,8 @@ android {
         applicationId = "ltechnologies.onionphone.onionvpn"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 94
-        versionName = "0.3.94"
+        versionCode = 95
+        versionName = "0.3.95"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
