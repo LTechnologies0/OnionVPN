@@ -23,6 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLPeerUnverifiedException
+import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import ltechnologies.onionphone.onionvpn.core.model.SocksJavaProxyAuth
 import ltechnologies.onionphone.onionvpn.core.model.TunnelEndpoints
@@ -433,24 +434,35 @@ class SocksDnsBootstrapRelay(
 
     private fun resolveViaDoh(udpQuery: ByteArray, deadlineNs: Long): ByteArray? {
         if (!running.get()) return null
+        // Audit TLS-1 (device-verified 400/505 on every endpoint, root cause
+        // TBD): log the ARRIVING wire shape once per query so the next
+        // device log can correlate server rejections with qtype/flags/EDNS
+        // of the DNSCrypt bootstrap query we forward verbatim. QNAME is
+        // deliberately NOT logged (query-name leak; dest_len convention).
+        if (running.get()) {
+            Timber.d(
+                "SocksDnsBootstrapRelay DoH query shape=%s",
+                DohDiagnostics.describeQuery(udpQuery),
+            )
+        }
         val endpoints = buildList {
             add(DohEndpoint(dohConnectHost, dohSniHost, dohPort, dohPath))
             DOH_ENDPOINTS.forEach { ep ->
                 if (ep.sniHost != dohSniHost) add(ep)
             }
         }
-        for (endpoint in endpoints) {
+        for ((index, endpoint) in endpoints.withIndex()) {
             if (!running.get()) return null
             var remaining = remainingMs(deadlineNs)
             if (remaining <= 0L) return null
             // Prefer OkHttp (battle-tested TLS+ALPN over Java SOCKS) — raw SSLSocket
             // over Socks5Client often got EOF mid-handshake on onionmasq sidecar.
-            resolveViaDohOkHttp(udpQuery, endpoint, remaining)?.let { return it }
+            resolveViaDohOkHttp(udpQuery, endpoint, index, remaining)?.let { return it }
             if (!running.get()) return null
             // Pass the shared deadline itself (not a remainingMs snapshot):
             // the raw-SSL leg recomputes what's left before each target and
             // each phase so its legs cannot overrun the 120s chain budget.
-            resolveViaDohRawSsl(udpQuery, endpoint, deadlineNs)?.let { return it }
+            resolveViaDohRawSsl(udpQuery, endpoint, index, deadlineNs)?.let { return it }
         }
         return null
     }
@@ -462,6 +474,7 @@ class SocksDnsBootstrapRelay(
     private fun resolveViaDohOkHttp(
         udpQuery: ByteArray,
         endpoint: DohEndpoint,
+        endpointIndex: Int,
         remainingMs: Long,
     ): ByteArray? {
         if (!running.get() || remainingMs <= 0L) return null
@@ -479,20 +492,20 @@ class SocksDnsBootstrapRelay(
                 .applyTorClientHardening()
                 .build()
             val url = "https://${endpoint.sniHost}:${endpoint.port}${endpoint.path}"
-            val body = udpQuery.toRequestBody(DNS_MESSAGE_MEDIA)
             SocksJavaProxyAuth.withCredentials(socksUser, socksPass, socksPort) {
-                client.newCall(
-                    Request.Builder()
-                        .url(url)
-                        .header("Accept", "application/dns-message")
-                        .header("User-Agent", "OnionVPN-bootstrap")
-                        .post(body)
-                        .build(),
-                ).execute().use { response ->
+                client.newCall(buildDohRequest(udpQuery, url)).execute().use { response ->
                     if (!response.isSuccessful) {
+                        // Audit TLS-1: status + bounded body excerpt + endpoint
+                        // index (no hostname — dest_len convention) so the next
+                        // device log shows WHY the server rejected the request.
+                        val excerpt = DohDiagnostics.excerpt(readErrorBodyExcerpt(response.body))
                         Timber.d(
-                            "SocksDnsBootstrapRelay DoH HTTP %s",
+                            "SocksDnsBootstrapRelay DoH HTTP %s ep=%d port=%d connect_len=%d body=%s",
                             response.code,
+                            endpointIndex,
+                            endpoint.port,
+                            endpoint.connectHost.length,
+                            excerpt,
                         )
                         return@withCredentials null
                     }
@@ -506,9 +519,49 @@ class SocksDnsBootstrapRelay(
             }
         } catch (error: Exception) {
             if (running.get()) {
-                Timber.d(error, "SocksDnsBootstrapRelay DoH OkHttp failed")
+                Timber.d(error, "SocksDnsBootstrapRelay DoH OkHttp failed ep=%d", endpointIndex)
             }
             null
+        }
+    }
+
+    /**
+     * Audit TLS-1: pin ALPN to http/1.1 (we write a plaintext HTTP/1.1
+     * request). SSLSocket.setApplicationProtocols exists on device API 29+
+     * but is hidden from the compile-time Android stub, hence reflection
+     * via the public SSLSocket class. Callers gate on API 29+.
+     */
+    private fun setHttp11Alpn(ssl: SSLSocket) {
+        try {
+            SSLSocket::class.java
+                .getMethod("setApplicationProtocols", Array<String>::class.java)
+                .invoke(ssl, arrayOf("http/1.1"))
+        } catch (e: Exception) {
+            if (running.get()) {
+                Timber.d(e, "SocksDnsBootstrapRelay DoH rawSSL ALPN pin failed")
+            }
+        }
+    }
+
+    /** Negotiated ALPN protocol, or null when unavailable (pre-API-29 / none). */
+    private fun negotiatedAlpn(ssl: SSLSocket): String? {
+        if (android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.Q) return null
+        return try {
+            SSLSocket::class.java.getMethod("getApplicationProtocol").invoke(ssl) as? String
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+    /** Read at most 128 bytes of an error body for the TLS-1 diagnostic log. */
+    private fun readErrorBodyExcerpt(body: okhttp3.ResponseBody?): ByteArray {
+        if (body == null) return ByteArray(0)
+        return try {
+            val buf = ByteArray(DohDiagnostics.MAX_EXCERPT_BYTES)
+            val n = body.source().read(buf)
+            if (n <= 0) ByteArray(0) else buf.copyOf(n)
+        } catch (_: Exception) {
+            ByteArray(0)
         }
     }
 
@@ -536,6 +589,7 @@ class SocksDnsBootstrapRelay(
     private fun resolveViaDohRawSsl(
         udpQuery: ByteArray,
         endpoint: DohEndpoint,
+        endpointIndex: Int,
         deadlineNs: Long,
     ): ByteArray? {
         // IP CONNECT + SNI avoids a second remote resolve; hostname CONNECT is SOCKS5h.
@@ -574,6 +628,16 @@ class SocksDnsBootstrapRelay(
                     runCatching {
                         ssl.enabledProtocols = arrayOf("TLSv1.3", "TLSv1.2")
                     }
+                    // Audit TLS-1: we speak plaintext HTTP/1.1 below, so ALPN
+                    // must never negotiate h2 — an h2-selected server would
+                    // read our request line as a corrupt HTTP/2 client
+                    // preface and answer instant 400/505 (device symptom on
+                    // Quad9 raw leg). Platform-default ALPN on Android
+                    // SSLSockets is not guaranteed http/1.1-only; pin it,
+                    // and log what was actually negotiated for device verify.
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                        setHttp11Alpn(ssl)
+                    }
                     val remSsl = remainingMs(deadlineNs)
                     if (remSsl <= 0L) return null
                     ssl.soTimeout = minOf(RAW_SSL_READ_CAP_MS, remSsl).toInt().coerceAtLeast(1)
@@ -582,6 +646,17 @@ class SocksDnsBootstrapRelay(
                     if (!hv.verify(endpoint.sniHost, ssl.session)) {
                         throw SSLPeerUnverifiedException("DoH hostname mismatch")
                     }
+                    // Audit TLS-1: record the negotiated ALPN/TLS so the next
+                    // device log proves or refutes the h2-preface hypothesis
+                    // for the raw-leg 400/505s.
+                    if (running.get()) {
+                        Timber.d(
+                            "SocksDnsBootstrapRelay DoH rawSSL ep=%d alpn=%s tls=%s",
+                            endpointIndex,
+                            negotiatedAlpn(ssl) ?: "none",
+                            ssl.session.protocol,
+                        )
+                    }
                     if (remainingMs(deadlineNs) <= 0L) return null
                     val out = BufferedOutputStream(ssl.getOutputStream())
                     // Re-arm SO_TIMEOUT from the shared deadline before every
@@ -589,26 +664,36 @@ class SocksDnsBootstrapRelay(
                     // reads, and per-read timeouts alone let a trickling DoH
                     // endpoint pin this worker past the chain budget.
                     val inp = BufferedInputStream(deadlineArmedStream(ssl, deadlineNs))
-                    val headers = buildString {
-                        append("POST ${endpoint.path} HTTP/1.1\r\n")
-                        append("Host: ${endpoint.sniHost}\r\n")
-                        append("Content-Type: application/dns-message\r\n")
-                        append("Accept: application/dns-message\r\n")
-                        append("Content-Length: ${udpQuery.size}\r\n")
-                        append("Connection: close\r\n")
-                        append("User-Agent: OnionVPN-bootstrap\r\n")
-                        append("\r\n")
-                    }.toByteArray(Charsets.US_ASCII)
-                    out.write(headers)
+                    out.write(
+                        buildDohRawRequestHeaders(endpoint.path, endpoint.sniHost, udpQuery.size),
+                    )
                     out.write(udpQuery)
                     out.flush()
-                    parseHttpDnsMessage(inp)?.let { body ->
-                        bindDohResponse(udpQuery, body)?.let { return it }
+                    val http = parseHttpDnsMessage(inp)
+                    if (http == null || http.status != 200) {
+                        if (running.get()) {
+                            Timber.d(
+                                "SocksDnsBootstrapRelay DoH rawSSL HTTP %s ep=%d " +
+                                    "connect_len=%d body=%s",
+                                http?.status ?: -1,
+                                endpointIndex,
+                                connectHost.length,
+                                DohDiagnostics.excerpt(http?.body ?: ByteArray(0)),
+                            )
+                        }
+                    } else {
+                        http.body?.let { body ->
+                            bindDohResponse(udpQuery, body)?.let { return it }
+                        }
                     }
                 }
             } catch (error: Exception) {
                 if (running.get()) {
-                    Timber.d(error, "SocksDnsBootstrapRelay DoH raw SSL failed")
+                    Timber.d(
+                        error,
+                        "SocksDnsBootstrapRelay DoH raw SSL failed ep=%d",
+                        endpointIndex,
+                    )
                 }
             } finally {
                 rawSocket?.let { liveSockets.remove(it) }
@@ -617,7 +702,13 @@ class SocksDnsBootstrapRelay(
         return null
     }
 
-    private fun parseHttpDnsMessage(inp: BufferedInputStream): ByteArray? {
+    /**
+     * Audit TLS-1: returns the status code and (when bounded-framable) the
+     * body for ALL statuses — previously non-200 bodies were discarded
+     * unread, so device logs could not show the server's rejection reason.
+     * Body reads stay capped (Content-Length ≤ 4096 or chunked ≤ 4096).
+     */
+    private fun parseHttpDnsMessage(inp: BufferedInputStream): DohHttpResponse? {
         val header = StringBuilder()
         while (true) {
             val line = readAsciiLine(inp) ?: return null
@@ -625,11 +716,8 @@ class SocksDnsBootstrapRelay(
             header.append(line).append('\n')
             if (header.length > 8_192) return null
         }
-        val status = header.lineSequence().firstOrNull().orEmpty()
-        if (!status.contains(" 200")) {
-            Timber.d("SocksDnsBootstrapRelay DoH HTTP status: %s", status.trim())
-            return null
-        }
+        val statusLine = header.lineSequence().firstOrNull().orEmpty()
+        val status = statusLine.split(' ').getOrNull(1)?.toIntOrNull() ?: -1
         val chunked = header.contains("transfer-encoding: chunked", ignoreCase = true)
         val length = Regex("""content-length:\s*(\d+)""", RegexOption.IGNORE_CASE)
             .find(header.toString())
@@ -643,8 +731,8 @@ class SocksDnsBootstrapRelay(
             }
             chunked -> readChunkedBody(inp)
             else -> null
-        } ?: return null
-        return body.takeIf { it.size >= 12 }
+        }
+        return DohHttpResponse(status, body)
     }
 
     /**
@@ -732,6 +820,45 @@ class SocksDnsBootstrapRelay(
             val path: String = DEFAULT_DOH_PATH,
         )
 
+        /** Status + bounded body of a raw-leg HTTP response (TLS-1 diagnostics). */
+        internal data class DohHttpResponse(
+            val status: Int,
+            val body: ByteArray?,
+        )
+
+        /**
+         * Audit TLS-1: OkHttp-leg request construction, extracted so unit
+         * tests can assert the exact wire shape (POST, URL, Content-Type,
+         * Accept, body == the arriving DNS wire message byte-for-byte).
+         */
+        internal fun buildDohRequest(udpQuery: ByteArray, url: String): Request =
+            Request.Builder()
+                .url(url)
+                .header("Accept", "application/dns-message")
+                .header("User-Agent", "OnionVPN-bootstrap")
+                .post(udpQuery.toRequestBody(DNS_MESSAGE_MEDIA))
+                .build()
+
+        /**
+         * Audit TLS-1: raw-leg request headers, extracted for exact-byte
+         * unit tests. RFC 8484 POST /dns-query, HTTP/1.1, CRLF framing,
+         * Content-Length == exactly one DNS wire message.
+         */
+        internal fun buildDohRawRequestHeaders(
+            path: String,
+            sniHost: String,
+            contentLength: Int,
+        ): ByteArray = buildString {
+            append("POST $path HTTP/1.1\r\n")
+            append("Host: $sniHost\r\n")
+            append("Content-Type: application/dns-message\r\n")
+            append("Accept: application/dns-message\r\n")
+            append("Content-Length: $contentLength\r\n")
+            append("Connection: close\r\n")
+            append("User-Agent: OnionVPN-bootstrap\r\n")
+            append("\r\n")
+        }.toByteArray(Charsets.US_ASCII)
+
         /** Ordered DoH providers — OkHttp uses [DohEndpoint.sniHost] via SOCKS5h. */
         private val DOH_ENDPOINTS = listOf(
             DohEndpoint(DEFAULT_DOH_CONNECT_HOST, DEFAULT_DOH_SNI_HOST),
@@ -807,5 +934,95 @@ class SocksDnsBootstrapRelay(
                 ThreadPoolExecutor.AbortPolicy(),
             )
         }
+    }
+}
+
+/**
+ * Audit TLS-1 D-level diagnostics for DoH attempts. Privacy convention
+ * (LOW7): lengths/counts/flags/status only — never the QNAME or any
+ * hostname. Response excerpts are capped at [MAX_EXCERPT_BYTES] and
+ * sanitized to printable ASCII ('.' otherwise) so a hostile endpoint
+ * body cannot forge log lines.
+ */
+internal object DohDiagnostics {
+    const val MAX_EXCERPT_BYTES = 128
+
+    /** Bounded printable-ASCII excerpt of an error/response body. */
+    fun excerpt(body: ByteArray): String {
+        if (body.isEmpty()) return ""
+        val n = minOf(body.size, MAX_EXCERPT_BYTES)
+        val sb = StringBuilder(n)
+        for (i in 0 until n) {
+            val b = body[i].toInt() and 0xff
+            sb.append(if (b in 32..126) b.toChar() else '.')
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Wire shape of an arriving DNS query: qtype, wire length, section
+     * counts, RD/AD/CD bits, EDNS presence + advertised UDP size, DO bit.
+     * All walks are bounds-checked via [DnsPacketParser.nameEnd]; a
+     * malformed tail stops the walk but keeps already-read header fields.
+     */
+    fun describeQuery(query: ByteArray): String {
+        if (query.size < 12) return "qtype=0 wire=${query.size} malformed=true"
+        fun u16(off: Int): Int =
+            ((query[off].toInt() and 0xff) shl 8) or (query[off + 1].toInt() and 0xff)
+
+        fun u32(off: Int): Long =
+            ((query[off].toLong() and 0xff) shl 24) or
+                ((query[off + 1].toLong() and 0xff) shl 16) or
+                ((query[off + 2].toLong() and 0xff) shl 8) or
+                (query[off + 3].toLong() and 0xff)
+
+        val flags = u16(2)
+        val qd = u16(4)
+        val an = u16(6)
+        val ns = u16(8)
+        val ar = u16(10)
+        var qtype = 0
+        var ednsSize = -1
+        var doBit = false
+
+        var pos = 12
+        var qi = 0
+        while (qi < qd) {
+            val end = DnsPacketParser.nameEnd(query, 0, pos, query.size) ?: break
+            if (end + 4 > query.size) break
+            if (qi == 0) qtype = u16(end)
+            pos = end + 4
+            qi++
+        }
+        // Skip answer + authority RRs, then scan additional for OPT (41).
+        fun skipRr(at: Int): Int? {
+            val end = DnsPacketParser.nameEnd(query, 0, at, query.size) ?: return null
+            if (end + 10 > query.size) return null
+            val rdLen = u16(end + 8)
+            val next = end + 10 + rdLen
+            return if (next <= query.size) next else null
+        }
+        var i = 0
+        while (i < an + ns) {
+            pos = skipRr(pos) ?: break
+            i++
+        }
+        i = 0
+        while (i < ar) {
+            val end = DnsPacketParser.nameEnd(query, 0, pos, query.size) ?: break
+            if (end + 10 > query.size) break
+            val type = u16(end)
+            if (type == 41 && ednsSize < 0) {
+                ednsSize = u16(end + 2)
+                doBit = (u32(end + 4) and 0x8000L) != 0L
+            }
+            pos = skipRr(pos) ?: break
+            i++
+        }
+        fun bit(mask: Int): Int = if (flags and mask != 0) 1 else 0
+        return "qtype=$qtype wire=${query.size} qd=$qd an=$an ns=$ns ar=$ar " +
+            "rd=${bit(0x0100)} ad=${bit(0x0020)} cd=${bit(0x0010)} " +
+            "edns=${if (ednsSize >= 0) ednsSize.toString() else "none"} " +
+            "do=${if (doBit) 1 else 0}"
     }
 }
