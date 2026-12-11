@@ -733,9 +733,6 @@ class TunnelForegroundService : Service() {
                                     val dnsUser = TunnelEndpoints.dnsCryptSocksUser(nextEpoch)
                                     var rotatedOk = false
                                     if (ports != null && sidecar > 0) {
-                                        // Circuits already rotated — never let bind/DNSCrypt
-                                        // failure flip NEWNYM to Result.failure / leave epoch
-                                        // bumped with no IsolationToken rewrite attempt logged.
                                         runCatching {
                                             ensureSocksDnsBootstrapRelay(
                                                 listenPort = ports.torDnsPort,
@@ -756,20 +753,39 @@ class TunnelForegroundService : Service() {
                                         }.onFailure {
                                             Timber.w(it, "DNSCrypt NEWNYM token rotate failed — epoch not bumped")
                                         }
+                                    } else if (!dnsCrypt.isRunning()) {
+                                        // Nothing to rotate: the next DNSCrypt start
+                                        // derives its token from the bumped epoch, so
+                                        // bumping now cannot diverge token vs epoch.
+                                        // (Audit circuit H1: a cache-clear "success"
+                                        // on cooldown-skip/not-running must not count
+                                        // as a rotate while DNSCrypt runs the old token.)
+                                        Timber.w(
+                                            "DNSCrypt NEWNYM rotate skipped — not running (ports=%s sidecar=%d)",
+                                            ports != null, sidecar,
+                                        )
+                                        rotatedOk = true
                                     } else {
-                                        // Audit DNSCrypt #4: respect the clear result
-                                        // (its internal last-good retry already ran);
-                                        // a failed clear must not bump the epoch.
-                                        rotatedOk = dnsCrypt.clearQueryCache().isSuccess
-                                        if (!rotatedOk) {
-                                            Timber.w("DNSCrypt NEWNYM fallback cache-clear failed — epoch not bumped")
-                                        }
+                                        Timber.w(
+                                            "DNSCrypt NEWNYM rotate impossible — running on old token, " +
+                                                "no sidecar/ports path (ports=%s sidecar=%d)",
+                                            ports != null, sidecar,
+                                        )
                                     }
                                     if (rotatedOk) {
                                         TunnelEndpoints.bumpAppSocksNymEpoch()
                                         onionmasqDnsNymEpoch = nextEpoch
+                                        Result.success(Unit)
+                                    } else {
+                                        // Audit circuit H1: token-rotate failure must
+                                        // NOT report NEWNYM success. The native stamp
+                                        // above stays (refreshCircuits DID consume its
+                                        // window); the failure handler below escalates
+                                        // to Blocking when DNSCrypt ended up dead.
+                                        Result.failure(
+                                            IllegalStateException("NEWNYM accepted, DNSCrypt token rotate failed"),
+                                        )
                                     }
-                                    Result.success(Unit)
                                 } else {
                                     // Count failed attempts toward rate limit to avoid hammering.
                                     lastOnionmasqNewNymMs = System.currentTimeMillis()
@@ -794,7 +810,16 @@ class TunnelForegroundService : Service() {
                                 val nextEpoch = TunnelEndpoints.appSocksNymEpoch + 1
                                 val dnsUser = TunnelEndpoints.dnsCryptSocksUser(nextEpoch)
                                 var rotatedOk = false
-                                if (ports != null) {
+                                if (ports == null) {
+                                    // Audit circuit H1: previously silent. Rotated
+                                    // only if there is no live DNSCrypt on the old
+                                    // token to diverge from the bumped epoch.
+                                    Timber.w(
+                                        "DNSCrypt NEWNYM rotate skipped — no runtime ports (running=%s)",
+                                        dnsCrypt.isRunning(),
+                                    )
+                                    rotatedOk = !dnsCrypt.isRunning()
+                                } else {
                                     runCatching {
                                         if (preferences.torEngine == TorEngine.ARTI) {
                                             val dnsUdpReady =
@@ -830,10 +855,24 @@ class TunnelForegroundService : Service() {
                                     onionmasqDnsNymEpoch = nextEpoch
                                 }
                                 if (preferences.torEngine == TorEngine.LITTLE_T) {
+                                    // Tor consumed its rate window even if the
+                                    // token rotate failed — keep the stamp (H1).
                                     lastLittleTNewNymMs = System.currentTimeMillis()
                                 }
+                                if (!rotatedOk) {
+                                    // Audit circuit H1: NEWNYM was accepted by Tor
+                                    // but app/DNSCrypt isolation tokens did not
+                                    // rotate — report failure truthfully instead
+                                    // of the old success("New identity") path.
+                                    Result.failure(
+                                        IllegalStateException("NEWNYM accepted, DNSCrypt token rotate failed"),
+                                    )
+                                } else {
+                                    nym
+                                }
+                            } else {
+                                nym
                             }
-                            nym
                         }
                     } finally {
                         identityRefreshing = false
@@ -856,6 +895,20 @@ class TunnelForegroundService : Service() {
                             _snapshot.value.phase,
                             lastError = TunnelFailure.userMessageOf(err, "newnym"),
                         )
+                        // Audit circuit H1/M2: a failed token rotate stops the
+                        // old DNSCrypt process first, so failure here usually
+                        // means DNSCrypt is DEAD while the snapshot claims
+                        // Connected. Escalate like the resume paths (Tor kept
+                        // for recovery). Runs after the finally cleared
+                        // identityRefreshing, so handleFailure won't defer-drop.
+                        if (_snapshot.value.phase == TunnelPhase.Connected && !dnsCrypt.isRunning()) {
+                            Timber.e("NEWNYM failed leaving DNSCrypt dead — escalating to Blocking")
+                            handleFailure(
+                                message = "DNSCrypt token rotate failed during NEWNYM",
+                                fromValidation = false,
+                                stopTorProcesses = false,
+                            )
+                        }
                     }
                     if (_snapshot.value.phase == TunnelPhase.Connected) {
                         startPeriodicValidation()
