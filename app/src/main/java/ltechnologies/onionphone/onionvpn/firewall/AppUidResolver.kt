@@ -11,7 +11,9 @@ import android.os.Build
 import android.os.Process
 import androidx.core.content.ContextCompat
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import timber.log.Timber
 
 /**
@@ -60,9 +62,26 @@ class AppUidResolver(
         Thread(r, "onionvpn-uid-index").apply { isDaemon = true }
     }
 
+    /**
+     * Audit COR-7: stop() swaps the executor (shutdownNow + reassign) from
+     * another thread while onReceive (main) or start() may be submitting.
+     * Snapshot the @Volatile reference first, then treat rejection as a
+     * dropped refresh (next broadcast/start retries) instead of letting
+     * RejectedExecutionException escape into onReceive — a framework-
+     * callback crash.
+     */
+    private fun executeIndexTask(task: () -> Unit) {
+        val executor: ExecutorService = indexExecutor
+        try {
+            executor.execute(task)
+        } catch (_: RejectedExecutionException) {
+            Timber.w("AppUidResolver index executor shut down — refresh dropped")
+        }
+    }
+
     private val packageReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
-            indexExecutor.execute {
+            executeIndexTask {
                 refreshIndex()
                 cache.clear()
             }
@@ -71,7 +90,7 @@ class AppUidResolver(
 
     fun start() {
         if (receiverRegistered) return
-        indexExecutor.execute { refreshIndex() }
+        executeIndexTask { refreshIndex() }
         val filter = IntentFilter().apply {
             addAction(Intent.ACTION_PACKAGE_ADDED)
             addAction(Intent.ACTION_PACKAGE_REMOVED)
